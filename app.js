@@ -1,7 +1,7 @@
 import { initializeApp, deleteApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut }
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-import { getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, collection, addDoc, onSnapshot, query, where, orderBy, limit, writeBatch, arrayUnion }
+import { getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, collection, addDoc, getDocs, onSnapshot, query, where, orderBy, limit, writeBatch, arrayUnion }
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { firebaseConfig } from "./firebase-config.js";
 
@@ -31,7 +31,7 @@ function gradeOptions(cur) {
 /* ---------- Code pénal : [nom, prison en minutes, amende en €] ---------- */
 const CODE = [
   ["Infractions (amende seule)", [
-    ["Défaut de permis", 0, 1000], ["Défaut d'assurance", 0, 1000], ["Outrage à agent", 0, 1000],
+    ["Défaut de permis", 0, 3000], ["Défaut d'assurance", 0, 1000], ["Outrage à agent", 0, 1000],
     ["Excès de vitesse de 10 km/h", 0, 1000], ["Excès de vitesse de 20 km/h", 0, 1000], ["Excès de vitesse de 30 km/h ou plus", 0, 1000],
     ["Conduite dangereuse", 0, 1000], ["Conduite à contresens", 0, 1000], ["Dégradation de biens publics", 0, 1000],
     ["Nuisance sonore", 0, 1000], ["Feu rouge ou stop non respecté", 0, 1000], ["Stationnement gênant", 0, 1000],
@@ -67,15 +67,41 @@ function calcPeine(it, tent, rec) {
 
 let app, auth, db;
 const agents = new Map(), records = new Map(), requests = new Map(), activity = new Map(), invites = new Map(), photos = new Map(),
-  vehicles = new Map(), warrants = new Map(), reports = new Map(), promotions = new Map();
-const loaded = { agents: false, records: false, requests: false, activity: false, invites: false, vehicles: false, warrants: false, reports: false, promotions: false };
-let unsubs = [];
+  vehicles = new Map(), warrants = new Map(), reports = new Map(), promotions = new Map(),
+  service = new Map(), sessions = new Map(), warnings = new Map(), roles = new Map();
+const loaded = { agents: false, records: false, requests: false, activity: false, invites: false, vehicles: false, warrants: false, reports: false, promotions: false, service: false, sessions: false, warnings: false, roles: false };
+let unsubs = [], svcTimer = null;
+const PERMIS = { valide: "Valide", suspendu: "Suspendu", sans: "Sans permis" };
+const PERMIS_PILL = { valide: "libre", suspendu: "incarcere", sans: "recherche" };
+const SERVICE_OBJ = 60, SESSION_MAX = 6 * 3600000;
+function weekStart() { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d.getTime(); }
+const fmtDur = m => Math.floor(m / 60) + " h " + String(m % 60).padStart(2, "0");
+const fmtHour = ts => new Date(ts).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+function svcMinutes(uid, since) {
+  let ms = 0; sessions.forEach(x => { if (x.uid === uid && (x.end || 0) >= since) ms += Number(x.dur) || 0; });
+  const cur = service.get(uid); if (cur) ms += Math.min(Date.now() - cur.start, SESSION_MAX);
+  return Math.round(ms / 60000);
+}
 let me = null, tab = "fiches", selectedId = null, queryText = "", filter = "all", confirmKey = "";
 let actPeriod = "30", actAgent = "all", vq = "", wq = "", rq = "";
 let setupDone = null, settingUp = false, gateError = "";
 let settings = { signupOpen: false, signupRole: "gestionnaire" }, announcement = null;
 
 const isMgr = () => !!me && (me.role === "createur" || me.role === "gestionnaire");
+/* Droits : le créateur et les gestionnaires ont tout ; un rôle personnalisé (ex. moniteur d'auto-école) ajoute des droits précis */
+const PERMS = [["casiers", "Créer et modifier les casiers"], ["permis", "Gérer les permis de conduire"], ["vehicules", "Gérer les véhicules"], ["mandats", "Émettre et clôturer les mandats"], ["demandes", "Traiter les demandes de casier"], ["rapports", "Voir et écrire les rapports"]];
+const myRole = () => (me && me.roleId ? roles.get(me.roleId) : null);
+const can = p => isMgr() || !!(myRole() && myRole().perms && myRole().perms[p]);
+const limited = () => !isMgr() && !!(myRole() && myRole().limite);
+const UNITES = [
+  { id: "BAC", nom: "Brigade anti-criminalité", desc: "Patrouilles de nuit et interpellations en flagrant délit." },
+  { id: "RAID", nom: "Recherche, assistance, intervention, dissuasion", desc: "Interventions à haut risque, prises d'otages, forcenés." },
+  { id: "BRI", nom: "Brigade de recherche et d'intervention", desc: "Enquêtes sur le grand banditisme et interventions ciblées." }
+];
+const FONCTIONS = ["Membre", "Adjoint", "Commandant"];
+const uniteLabel = a => a && a.unite ? (a.fonction && a.fonction !== "Membre" ? a.fonction + " " : "") + a.unite : "";
+const initials = n => String(n || "?").trim().split(/\s+/).slice(0, 2).map(w => w[0] || "").join("").toUpperCase();
+let profilUid = null, uniteSel = null, perQ = "", perF = "all", pubPage = "home", pubQuery = "", pubSel = null, pubRecords = null, pubErr = "", codeQ = "", shellSig = "", matPending = false;
 const isCreateur = () => !!me && me.role === "createur";
 const fmt = ts => ts ? new Date(ts).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" }) : "";
 const fmtDay = ts => ts ? new Date(ts).toLocaleDateString("fr-FR") : "";
@@ -135,12 +161,12 @@ function renderGate(kind) {
       <div class="field"><label for="j-name">Nom RP</label><input id="j-name" name="name" required maxlength="40" placeholder="ex. Gardien Jean Martin"></div>
       <div class="field"><label for="j-pw">Mot de passe</label><input id="j-pw" name="pw" type="password" required minlength="6" autocomplete="new-password"></div>
       <p class="err form-err">${esc(gateError)}</p><button class="btn primary" type="submit">Créer mon compte</button></form>
-    <p class="sub2 gate-alt"><button type="button" class="linkbtn" data-act="gate-login">Retour à la connexion</button></p>`;
+    <p class="sub2 gate-alt"><button type="button" class="linkbtn" data-act="gate-login">Retour à la connexion</button> · <button type="button" class="linkbtn" data-act="pub" data-page="home">Accueil</button></p>`;
   else body = `<h2>Connexion</h2><p class="lead">Accès réservé aux membres des Forces de l'Ordre de Golden Town.</p>
     <form data-form="login"><div class="field"><label for="l-ident">Identifiant</label><input id="l-ident" name="ident" required autocomplete="username" autocapitalize="off"></div>
       <div class="field"><label for="l-pw">Mot de passe</label><input id="l-pw" name="pw" type="password" required autocomplete="current-password"></div>
       <p class="err form-err">${esc(gateError)}</p><button class="btn primary" type="submit">Se connecter</button></form>
-    <p class="sub2 gate-alt">${settings.signupOpen ? 'Pas encore de compte ? <button type="button" class="linkbtn" data-act="gate-join">Créer mon compte</button>' : 'Nouveau ? <button type="button" class="linkbtn" data-act="gate-join">J\'ai un code d\'invitation</button>'}</p>`;
+    <p class="sub2 gate-alt">${settings.signupOpen ? 'Pas encore de compte ? <button type="button" class="linkbtn" data-act="gate-join">Créer mon compte</button>' : 'Nouveau ? <button type="button" class="linkbtn" data-act="gate-join">J\'ai un code d\'invitation</button>'} · <button type="button" class="linkbtn" data-act="pub" data-page="home">Retour à l\'accueil</button></p>`;
   $("#app").innerHTML = `<div class="top"><div class="wrap"><div class="brand">${BADGE}<div><h1>Forces de l'Ordre</h1><small>Golden Town · RP</small></div></div></div></div><div class="gate"><div class="card">${body}</div></div>`;
 }
 async function refreshSetup() {
@@ -149,8 +175,9 @@ async function refreshSetup() {
 }
 
 /* ---------- application ---------- */
-function startApp() {
-  tab = "fiches"; selectedId = null; confirmKey = ""; queryText = ""; filter = "all"; actAgent = "all";
+async function startApp() {
+  if (me.roleId) { try { const rs = await getDoc(doc(db, "roles", me.roleId)); if (rs.exists()) roles.set(me.roleId, rs.data()); } catch (e) { } }
+  tab = "accueil"; profilUid = null; uniteSel = null; selectedId = null; confirmKey = ""; queryText = ""; filter = "all"; actAgent = "all";
   Object.keys(loaded).forEach(k => { loaded[k] = false; });
   renderShell();
   const onErr = e => toast(errMsg(e));
@@ -159,9 +186,14 @@ function startApp() {
   }, onErr));
   sub("agents", agents, collection(db, "agents"));
   sub("records", records, collection(db, "records"));
-  sub("requests", requests, isMgr() ? collection(db, "requests") : query(collection(db, "requests"), where("byUid", "==", me.uid)));
+  sub("roles", roles, collection(db, "roles"));
+  sub("requests", requests, can("demandes") ? collection(db, "requests") : query(collection(db, "requests"), where("byUid", "==", me.uid)));
   sub("vehicles", vehicles, collection(db, "vehicles"));
   sub("warrants", warrants, collection(db, "warrants"));
+  sub("service", service, collection(db, "service"));
+  sub("sessions", sessions, isCreateur() ? query(collection(db, "sessions"), orderBy("end", "desc"), limit(3000)) : query(collection(db, "sessions"), where("uid", "==", me.uid)));
+  if (isCreateur()) sub("warnings", warnings, query(collection(db, "warnings"), orderBy("ts", "desc"), limit(300)));
+  clearInterval(svcTimer); svcTimer = setInterval(updateService, 60000);
   sub("reports", reports, query(collection(db, "reports"), orderBy("ts", "desc"), limit(300)));
   if (isCreateur()) sub("activity", activity, query(collection(db, "activity"), orderBy("ts", "desc"), limit(2000)));
   if (isMgr()) {
@@ -172,37 +204,47 @@ function startApp() {
   unsubs.push(onSnapshot(doc(db, "meta", "settings"), s => { settings = Object.assign({ signupOpen: false, signupRole: "gestionnaire" }, s.exists() ? s.data() : {}); if (tab === "agents") updateAgents(); }, () => { }));
 }
 function teardown() {
-  unsubs.forEach(u => u()); unsubs = [];
-  [agents, records, requests, activity, invites, photos, vehicles, warrants, reports, promotions].forEach(m => m.clear());
+  unsubs.forEach(u => u()); unsubs = []; clearInterval(svcTimer);
+  [agents, records, requests, activity, invites, photos, vehicles, warrants, reports, promotions, service, sessions, warnings, roles].forEach(m => m.clear());
   announcement = null; closeModal();
 }
 async function logout() { await signOut(auth); }
 
 const TABS = () => {
-  const t = [["fiches", "Casiers"], ["vehicules", "Véhicules"], ["mandats", "Mandats"], ["rapports", "Rapports"], ["demandes", "Demandes"]];
+  const ok = p => !limited() || can(p), t = [["accueil", "Accueil"]];
+  if (ok("casiers")) t.push(["fiches", "Casiers"]);
+  if (ok("vehicules")) t.push(["vehicules", "Véhicules"]);
+  if (ok("mandats")) t.push(["mandats", "Mandats"]);
+  if (ok("permis")) t.push(["permis", "Permis"]);
+  if (ok("rapports")) t.push(["rapports", "Rapports"]);
+  if (ok("demandes")) t.push(["demandes", "Demandes"]);
+  if (!limited()) t.push(["unites", "Unités"]);
+  t.push(["code", "Code pénal"]);
   if (isMgr()) t.push(["agents", "Agents"]);
   if (isCreateur()) t.push(["activite", "Activité"], ["corbeille", "Corbeille"]);
   return t;
 };
-const TABID = { vehicules: "veh", mandats: "war", rapports: "rep", demandes: "reqs", agents: "ag", activite: "act", corbeille: "cor" };
-const TABFN = () => ({ fiches: () => { updateList(); updateDetail(); }, vehicules: updateVehicules, mandats: updateMandats, rapports: updateRapports, demandes: updateDemandes, agents: updateAgents, activite: updateActivite, corbeille: updateCorbeille });
+const TABID = { accueil: "home", permis: "per", unites: "uni", code: "cod", profil: "pro", vehicules: "veh", mandats: "war", rapports: "rep", demandes: "reqs", agents: "ag", activite: "act", corbeille: "cor" };
+const TABFN = () => ({ accueil: updateAccueil, permis: updatePermis, unites: updateUnites, code: updateCodeInterne, profil: updateProfil, fiches: () => { updateList(); updateDetail(); }, vehicules: updateVehicules, mandats: updateMandats, rapports: updateRapports, demandes: updateDemandes, agents: updateAgents, activite: updateActivite, corbeille: updateCorbeille });
 
 function renderShell() {
   $("#app").innerHTML = `<div class="top"><div class="wrap"><div class="brand">${BADGE}<div><h1>Forces de l'Ordre</h1><small>Golden Town · RP</small></div></div>
-    <div class="who"><div><b>${esc(me.name)}</b><span>${esc(me.grade || ROLE[me.role])} · ${ROLE[me.role]}</span></div><button class="btn ghost small" data-act="logout">Déconnexion</button></div></div>
+    <div class="who"><button class="whoid" data-act="profil" data-id="${esc(me.uid)}" aria-label="Ma carte professionnelle"><b>${esc(me.name)}</b><span>${esc(me.grade || ROLE[me.role])} · ${ROLE[me.role]}</span></button><button class="btn ghost small" data-act="logout">Déconnexion</button></div></div>
     <div class="tabs"><div class="wrap" role="tablist">${TABS().map(t => `<button class="tab" role="tab" data-act="tab" data-tab="${t[0]}" aria-selected="${t[0] === tab}">${t[1]}${t[0] === "demandes" ? '<span class="count" id="pendcount" hidden></span>' : ""}${t[0] === "mandats" ? '<span class="count red" id="warncount" hidden></span>' : ""}</button>`).join("")}</div></div></div>
+    <div class="svcbar" id="svcbar"></div>
     <div class="annonce" id="annonce" hidden></div>
     <main><div class="wrap" id="tabbody"></div></main>`;
-  renderTab(); updateBadge(); renderAnnonce();
+  shellSig = TABS().map(t => t[0]).join();
+  renderTab(); updateBadge(); renderAnnonce(); updateService();
 }
 function renderTab() {
-  if (!TABS().some(t => t[0] === tab)) tab = "fiches";
+  if (tab !== "profil" && !TABS().some(t => t[0] === tab)) tab = "accueil";
   document.querySelectorAll(".tab").forEach(b => b.setAttribute("aria-selected", String(b.dataset.tab === tab)));
   const body = $("#tabbody"); if (!body) return;
   if (tab === "fiches") {
     body.innerHTML = `<div class="bar"><div class="grow"><input id="q" type="search" aria-label="Rechercher" placeholder="Rechercher un nom, un prénom ou un n° de dossier" value="${esc(queryText)}"></div>
       <select id="flt" style="width:auto" aria-label="Filtrer par statut"><option value="all">Tous les statuts</option>${STATUTS.map(s => `<option value="${s[0]}"${filter === s[0] ? " selected" : ""}>${s[0]}</option>`).join("")}</select>
-      ${isMgr() ? '<button class="btn primary" data-act="new-fiche">Nouvelle fiche</button>' : ""}</div>
+      ${can("casiers") ? '<button class="btn primary" data-act="new-fiche">Nouvelle fiche</button>' : ""}</div>
       <div class="panes"><div class="panel list" id="list"></div><div class="panel" id="detail"></div></div><input type="file" id="photo-in" accept="image/*" hidden>`;
   } else body.innerHTML = `<div id="${TABID[tab]}"></div>`;
   TABFN()[tab]();
@@ -216,13 +258,50 @@ function refreshData() {
   const a = agents.get(me.uid);
   if (loaded.agents && !a) { logout(); return; }
   if (a) {
-    const prevRole = me.role;
+    const prevRole = me.role, prevRoleId = me.roleId || "";
     me = Object.assign({ uid: me.uid }, a);
+    if ((a.roleId || "") !== prevRoleId) { location.reload(); return; }
     if (me.role !== prevRole) { renderShell(); return; }
     const w = $(".who span"); if (w) w.textContent = (me.grade || ROLE[me.role]) + " · " + ROLE[me.role];
   }
-  updateBadge();
+  ensureMatricule();
+  if (a && TABS().map(t => t[0]).join() !== shellSig) { renderShell(); return; }
+  updateBadge(); updateService();
   const fn = TABFN()[tab]; if (fn) fn();
+}
+function ensureMatricule() {
+  if (matPending || !me || me.matricule || !loaded.agents) return;
+  matPending = true;
+  const used = new Set([...agents.values()].map(a => a.matricule).filter(Boolean)), free = [];
+  for (let i = 0; i < 100; i++) { const m = String(i).padStart(2, "0"); if (!used.has(m)) free.push(m); }
+  const m = free.length ? free[crypto.getRandomValues(new Uint32Array(1))[0] % free.length] : String(Math.floor(Math.random() * 100)).padStart(2, "0");
+  updateDoc(doc(db, "agents", me.uid), { matricule: m }).catch(() => { }).finally(() => { matPending = false; });
+}
+function updateService() {
+  const el = $("#svcbar"); if (!el || !me) return;
+  const mine = service.get(me.uid), now = Date.now();
+  const list = [...service.entries()].map(([uid, v]) => Object.assign({ uid }, v)).sort((a, b) => a.start - b.start);
+  const wk = svcMinutes(me.uid, weekStart()), ok = wk >= SERVICE_OBJ;
+  el.innerHTML = `<div class="wrap"><div class="svc-main">
+    <button class="btn ${mine ? "danger" : "primary"} big" data-act="svc-toggle">${mine ? "Arrêter mon service" : "Prendre mon service"}</button>
+    <div class="svc-me">${mine ? `<b>En service depuis ${fmtHour(mine.start)}</b>` : "<b>Hors service</b>"}<div class="sub2">Cette semaine : <span class="${ok ? "okt" : "badt"}">${fmtDur(wk)}</span> / ${fmtDur(SERVICE_OBJ)} demandées</div></div>
+    <div class="svc-list"><span class="sub2">En service (${list.length})</span> ${list.length ? list.map(v => { const old = now - v.start > SESSION_MAX; return `<span class="chip${old ? " old" : ""}"><i class="dot"></i><button class="linkbtn" data-act="profil" data-id="${esc(v.uid)}">${esc(v.name)}</button> · ${fmtHour(v.start)}${old ? " (oubli ?)" : ""}${old && isMgr() && v.uid !== me.uid ? ` <button class="linkbtn" data-act="svc-close" data-id="${esc(v.uid)}">Clôturer</button>` : ""}</span>`; }).join("") : '<span class="sub2">personne</span>'}</div></div></div>`;
+}
+async function endService(uid) {
+  const cur = service.get(uid); if (!cur) return;
+  const now = Date.now(), el = now - cur.start, dur = Math.min(el, SESSION_MAX), other = uid !== me.uid, batch = writeBatch(db);
+  batch.delete(doc(db, "service", uid));
+  batch.set(doc(collection(db, "sessions")), { uid, name: cur.name, start: cur.start, end: now, dur, capped: el > SESSION_MAX, by: me.name, byUid: me.uid, ts: now });
+  logAct(batch, "service_fin", (other ? cur.name + " (clôturé par " + me.name + ") · " : "") + Math.round(dur / 60000) + " min");
+  await batch.commit();
+  toast(other ? "Service de " + cur.name + " clôturé." : "Service terminé : " + fmtDur(Math.round(dur / 60000)) + (el > SESSION_MAX ? " (plafonné à 6 h)." : "."));
+}
+async function toggleService() {
+  if (service.has(me.uid)) { await endService(me.uid); return; }
+  const now = Date.now(), batch = writeBatch(db);
+  batch.set(doc(db, "service", me.uid), { uid: me.uid, name: me.name, grade: me.grade || "", start: now });
+  logAct(batch, "service_debut", "");
+  await batch.commit(); toast("Service pris. Bon courage !");
 }
 function openFiche(id) { closeModal(); tab = "fiches"; selectedId = id; confirmKey = ""; renderTab(); if (window.innerWidth <= 820) { const d = $("#detail"); if (d) d.scrollIntoView({ block: "start" }); } }
 
@@ -244,9 +323,9 @@ function updateList() {
   const live = liveRecords();
   const items = live.map(([id, r]) => Object.assign({}, r, { id })).filter(r => (filter === "all" || r.statut === filter) && (!q || (r.nom + " " + r.prenom + " " + r.ref).toLowerCase().includes(q))).sort((a, b) => (a.nom || "").localeCompare(b.nom || "", "fr"));
   if (!loaded.records) { el.innerHTML = '<div class="empty">Chargement des dossiers…</div>'; return; }
-  if (!live.length) { el.innerHTML = `<div class="empty"><b>Aucun casier enregistré</b>${isMgr() ? "Ouvre la première fiche avec « Nouvelle fiche »." : "Les dossiers apparaîtront ici dès qu'un gestionnaire les aura créés."}</div>`; return; }
+  if (!live.length) { el.innerHTML = `<div class="empty"><b>Aucun casier enregistré</b>${can("casiers") ? "Ouvre la première fiche avec « Nouvelle fiche »." : "Les dossiers apparaîtront ici dès qu'un gestionnaire les aura créés."}</div>`; return; }
   if (!items.length) { el.innerHTML = '<div class="empty"><b>Aucun résultat</b>Essaie un autre nom ou un autre statut.</div>'; return; }
-  el.innerHTML = items.map(r => `<button class="item" data-act="select" data-id="${esc(r.id)}" aria-current="${r.id === selectedId}"><div class="nm">${esc(r.nom)} ${esc(r.prenom)}</div><div class="meta"><span class="mono">${esc(r.ref)} · ${(r.infractions || []).length} infr.</span><span>${wset.has(r.id) ? '<span class="pill recherche">Mandat</span> ' : ""}<span class="pill ${slug(r.statut)}">${esc(r.statut)}</span></span></div></button>`).join("");
+  el.innerHTML = items.map(r => `<button class="item" data-act="select" data-id="${esc(r.id)}" aria-current="${r.id === selectedId}"><div class="nm">${esc(r.nom)} ${esc(r.prenom)}</div><div class="meta"><span class="mono">${esc(r.ref)} · ${(r.infractions || []).length} infr.</span><span>${wset.has(r.id) ? '<span class="pill recherche">Mandat</span> ' : ""}${r.permis && r.permis.statut && r.permis.statut !== "valide" ? `<span class="pill ${PERMIS_PILL[r.permis.statut]}">${PERMIS[r.permis.statut]}</span> ` : ""}<span class="pill ${slug(r.statut)}">${esc(r.statut)}</span></span></div></button>`).join("");
 }
 function infRow(i, mg) {
   const mods = [i.tentative ? "tentative" : "", i.recidive ? "récidive" : ""].filter(Boolean).join(", ");
@@ -271,18 +350,21 @@ function updateDetail() {
   if (!r || r.deleted) { el.innerHTML = '<div class="empty"><b>Aucun dossier ouvert</b>Choisis un nom dans la liste pour afficher son casier.</div>'; return; }
   const inf = (r.infractions || []).slice().sort((a, b) => (b.ts || 0) - (a.ts || 0));
   const total = inf.reduce((s, i) => s + (Number(i.amende) || 0), 0);
-  const mg = isMgr();
+  const mg = can("casiers"), pm = can("permis");
   const ws = activeWarrants().filter(w => w.recordId === selectedId);
   const vs = [...vehicles.values()].filter(v => v.recordId === selectedId);
   el.innerHTML = `<div class="detail"><div class="dhead"><div class="dleft">${photoHtml(r)}<div><div class="mono">${esc(r.ref)}</div><h2>${esc(r.nom)} ${esc(r.prenom)}</h2></div></div><span class="pill ${slug(r.statut)}">${esc(r.statut)}</span></div>
+    ${r.permis && (r.permis.statut === "suspendu" || r.permis.statut === "sans") ? `<div class="warnbar"><b>Permis : ${PERMIS[r.permis.statut].toLowerCase()}</b>${r.permis.motif ? `<div>${esc(r.permis.motif)}</div>` : ""}<div class="sub2">${r.permis.duree ? "Durée : " + esc(r.permis.duree) + " · " : ""}Par ${esc(r.permis.by || "—")} · ${fmt(r.permis.at)}</div><div class="sub2">Si la personne est contrôlée au volant : « Défaut de permis » (${euro(3000)}).</div></div>` : ""}
     ${ws.map(w => `<div class="warnbar"><b>Mandat de recherche actif</b><div>${esc(w.motif)}</div><div class="sub2">Émis par ${esc(w.createdBy)} · ${fmt(w.createdAt)}</div></div>`).join("")}
     <dl class="facts"><div><dt>Naissance</dt><dd>${esc(r.naissance || "Non renseignée")}</dd></div><div><dt>Infractions</dt><dd>${inf.length}</dd></div>
+    <div><dt>Permis</dt><dd>${r.permis && r.permis.statut ? `<span class="pill ${PERMIS_PILL[r.permis.statut]}">${PERMIS[r.permis.statut]}</span>` : '<span class="sub2">Non renseigné</span>'}</dd></div>
     <div><dt>Dossier ouvert par</dt><dd>${esc(r.createdBy || "—")}${r.createdAt ? `<div class="sub2">${fmt(r.createdAt)}</div>` : ""}</dd></div>
     <div><dt>Dernière modification</dt><dd>${r.updatedBy ? esc(r.updatedBy) + `<div class="sub2">${fmt(r.updatedAt)}</div>` : "—"}</dd></div></dl>
     ${r.notes ? `<p class="notes">${esc(r.notes)}</p>` : ""}
     ${vs.length ? `<div class="sect"><h3>Véhicules</h3></div><div class="vlinks">${vs.map(v => `<span class="plate">${esc(v.plaque)}</span> <span class="sub2">${esc([v.modele, v.couleur].filter(Boolean).join(" · "))}</span>`).join("<br>")}</div>` : ""}
     <div class="sect"><h3>Casier judiciaire</h3>${mg ? '<button class="btn small primary" data-act="add-inf">Ajouter au casier</button>' : ""}</div>
     ${inf.length ? infListHtml(inf, mg) + `<div class="total"><span>Total des amendes</span><span class="mono">${euro(total)}</span></div>` : '<div class="empty">Casier vierge.</div>'}
+    ${pm ? `<div class="sect"><h3>Permis de conduire</h3></div>${permisActions(selectedId, r)}${permisLogHtml(r)}` : ""}
     ${mg ? `<div class="sect"><h3>Gestion du dossier</h3></div><div class="acts"><button class="btn" data-act="edit-fiche">Modifier la fiche</button><button class="btn" data-act="photo-pick">${r.hasPhoto ? "Changer la photo" : "Ajouter une photo"}</button>${r.hasPhoto ? '<button class="btn" data-act="photo-del">Retirer la photo</button>' : ""}${confirmKey === "fiche:" + selectedId ? '<button class="btn danger" data-act="confirm-del">Mettre à la corbeille</button><button class="btn" data-act="cancel-key">Annuler</button>' : `<button class="btn danger" data-act="ask-key" data-key="fiche:${esc(selectedId)}">Supprimer la fiche</button>`}</div>` : ""}</div>`;
 }
 function photoHtml(r) {
@@ -363,7 +445,17 @@ function infForm() {
     <div class="field"><label for="i-desc">Notes</label><textarea id="i-desc" name="desc" maxlength="600" placeholder="Lieu, circonstances, véhicule…"></textarea></div>
     <p class="sub2">Rappels : pour un même acte, retiens uniquement la forme la plus grave. Complicité : même peine que l'auteur. Toute arme ou drogue illégale est confisquée. Les cases prison et amende restent modifiables.</p>
     <p class="err form-err"></p><div class="mfoot"><button class="btn" type="button" data-act="close">Annuler</button><button class="btn primary" type="submit">Ajouter au casier</button></div></form>`);
+  const r0 = records.get(selectedId);
+  if (r0 && r0.permis && (r0.permis.statut === "sans" || r0.permis.statut === "suspendu")) {
+    const l0 = document.querySelector("#lines .line"); l0.querySelector(".l-code").value = "Défaut de permis"; recalcLine(l0, true);
+  }
   updateFormTotals();
+}
+function warnForm(uid) {
+  const a = agents.get(uid); if (!a) return;
+  openModal(`<h2>Avertissement</h2><p class="sub2" style="margin-top:0">${esc(a.name)} · ${esc(a.grade || "")}</p><form data-form="avertissement" data-id="${esc(uid)}">
+    <div class="field"><label for="w-motif">Motif</label><input id="w-motif" name="motif" required maxlength="250" placeholder="ex. Moins d'une heure de service cette semaine"></div>
+    <p class="err form-err"></p><div class="mfoot"><button class="btn" type="button" data-act="close">Annuler</button><button class="btn primary" type="submit">Noter l'avertissement</button></div></form>`);
 }
 function recalcLine(line, fromSelect) {
   const code = line.querySelector(".l-code").value;
@@ -398,14 +490,14 @@ function updateVehicules() {
   const el = $("#veh"); if (!el) return;
   if (!el.dataset.ready) {
     el.dataset.ready = "1";
-    el.innerHTML = `<div class="bar"><div class="grow"><input id="vq" type="search" aria-label="Rechercher un véhicule" placeholder="Rechercher une plaque, un modèle ou un propriétaire" value="${esc(vq)}"></div>${isMgr() ? '<button class="btn primary" data-act="new-veh">Ajouter un véhicule</button>' : ""}</div><div class="panel" id="vlist"></div>`;
+    el.innerHTML = `<div class="bar"><div class="grow"><input id="vq" type="search" aria-label="Rechercher un véhicule" placeholder="Rechercher une plaque, un modèle ou un propriétaire" value="${esc(vq)}"></div>${can("vehicules") ? '<button class="btn primary" data-act="new-veh">Ajouter un véhicule</button>' : ""}</div><div class="panel" id="vlist"></div>`;
   }
   const q = nrm(vq);
   const list = [...vehicles.entries()].map(([id, v]) => Object.assign({ id }, v)).filter(v => !q || nrm(v.plaque + v.modele + v.owner + v.couleur).includes(q)).sort((a, b) => (a.plaque || "").localeCompare(b.plaque || ""));
-  $("#vlist").innerHTML = !loaded.vehicules && !loaded.vehicles ? '<div class="empty">Chargement…</div>' : !vehicles.size ? `<div class="empty"><b>Aucun véhicule enregistré</b>${isMgr() ? "Ajoute un véhicule avec sa plaque pour le retrouver lors d'un contrôle." : ""}</div>` : !list.length ? '<div class="empty"><b>Aucun résultat</b>Vérifie la plaque ou le nom.</div>' :
+  $("#vlist").innerHTML = !loaded.vehicules && !loaded.vehicles ? '<div class="empty">Chargement…</div>' : !vehicles.size ? `<div class="empty"><b>Aucun véhicule enregistré</b>${can("vehicules") ? "Ajoute un véhicule avec sa plaque pour le retrouver lors d'un contrôle." : ""}</div>` : !list.length ? '<div class="empty"><b>Aucun résultat</b>Vérifie la plaque ou le nom.</div>' :
     list.map(v => `<div class="req"><div class="top2"><span><span class="plate">${esc(v.plaque)}</span> <b>${esc(v.modele || "Modèle inconnu")}</b>${v.couleur ? " · " + esc(v.couleur) : ""}</span><span class="pill ${vslug(v.statut)}">${esc(v.statut || "Normal")}</span></div>
       <div class="sub">Propriétaire : ${v.recordId && records.has(v.recordId) ? `<button class="linkbtn" data-act="open-fiche" data-id="${esc(v.recordId)}">${esc(v.owner)}</button>` : esc(v.owner || "inconnu")}</div>${v.notes ? `<p>${esc(v.notes)}</p>` : ""}
-      ${isMgr() ? `<div class="acts"><button class="btn small" data-act="edit-veh" data-id="${esc(v.id)}">Modifier</button>${delBtn("veh:" + v.id, "del-veh", v.id)}</div>` : ""}</div>`).join("");
+      ${can("vehicules") ? `<div class="acts"><button class="btn small" data-act="edit-veh" data-id="${esc(v.id)}">Modifier</button>${delBtn("veh:" + v.id, "del-veh", v.id)}</div>` : ""}</div>`).join("");
 }
 function vehForm(v) {
   v = v || {};
@@ -423,14 +515,14 @@ function updateMandats() {
   const el = $("#war"); if (!el) return;
   if (!el.dataset.ready) {
     el.dataset.ready = "1";
-    el.innerHTML = `<div class="bar"><div class="grow"><input id="wq" type="search" aria-label="Rechercher un mandat" placeholder="Rechercher un nom ou un motif" value="${esc(wq)}"></div>${isMgr() ? '<button class="btn primary" data-act="new-war">Émettre un mandat</button>' : ""}</div><div id="wbody"></div>`;
+    el.innerHTML = `<div class="bar"><div class="grow"><input id="wq" type="search" aria-label="Rechercher un mandat" placeholder="Rechercher un nom ou un motif" value="${esc(wq)}"></div>${can("mandats") ? '<button class="btn primary" data-act="new-war">Émettre un mandat</button>' : ""}</div><div id="wbody"></div>`;
   }
   const q = nrm(wq);
   const all = [...warrants.entries()].map(([id, w]) => Object.assign({ id }, w)).filter(w => !q || nrm(w.cible + w.motif).includes(q)).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
   const act = all.filter(w => w.statut === "actif"), clos = all.filter(w => w.statut !== "actif").slice(0, 30);
   const row = w => `<div class="req"><div class="top2"><b>${w.recordId && records.has(w.recordId) ? `<button class="linkbtn" data-act="open-fiche" data-id="${esc(w.recordId)}">${esc(w.cible)}</button>` : esc(w.cible)}</b><span class="pill ${w.statut === "actif" ? "recherche" : "libre"}">${w.statut === "actif" ? "Actif" : "Clos"}</span></div>
     <p>${esc(w.motif)}</p><div class="sub">Émis par ${esc(w.createdBy)} · ${fmt(w.createdAt)}${w.statut !== "actif" ? " · clos par " + esc(w.closedBy || "?") + " le " + fmt(w.closedAt) : ""}</div>
-    ${isMgr() ? `<div class="acts">${w.statut === "actif" ? `<button class="btn small primary" data-act="close-war" data-id="${esc(w.id)}">Clôturer</button>` : ""}${isCreateur() ? delBtn("war:" + w.id, "del-war", w.id) : ""}</div>` : ""}</div>`;
+    ${can("mandats") ? `<div class="acts">${w.statut === "actif" ? `<button class="btn small primary" data-act="close-war" data-id="${esc(w.id)}">Clôturer</button>` : ""}${isCreateur() ? delBtn("war:" + w.id, "del-war", w.id) : ""}</div>` : ""}</div>`;
   $("#wbody").innerHTML = !loaded.warrants ? '<div class="panel empty">Chargement…</div>' :
     `<h2 class="h2s" style="margin-top:0">Mandats actifs (${act.length})</h2><div class="panel">${act.length ? act.map(row).join("") : '<div class="empty">Aucun mandat actif.</div>'}</div>` +
     (clos.length ? `<h2 class="h2s">Mandats clos</h2><div class="panel">${clos.map(row).join("")}</div>` : "");
@@ -474,9 +566,9 @@ function updateDemandes() {
   const card = r => `<div class="req"><div class="top2"><b>${esc(r.type)} · ${esc(r.cible)}</b><span class="pill ${r.statut === "attente" ? "attente" : r.statut === "acceptee" ? "acceptee" : "refusee"}">${r.statut === "attente" ? "En attente" : r.statut === "acceptee" ? "Acceptée" : "Refusée"}</span></div>
     ${r.details ? `<p>${esc(r.details)}</p>` : ""}<div class="sub">Demandé par ${esc(r.byName)} · ${fmt(r.ts)}</div>
     ${r.statut !== "attente" ? `<div class="sub">${r.statut === "acceptee" ? "Acceptée" : "Refusée"} par ${esc(r.decidedBy)} · ${fmt(r.decidedAt)}${r.note ? " — " + esc(r.note) : ""}</div>` : ""}
-    ${r.statut === "attente" && isMgr() ? `<div class="acts"><button class="btn small primary" data-act="decide" data-id="${esc(r.id)}" data-d="acceptee">Accepter</button><button class="btn small danger" data-act="decide" data-id="${esc(r.id)}" data-d="refusee">Refuser</button></div>` : ""}</div>`;
+    ${r.statut === "attente" && can("demandes") ? `<div class="acts"><button class="btn small primary" data-act="decide" data-id="${esc(r.id)}" data-d="acceptee">Accepter</button><button class="btn small danger" data-act="decide" data-id="${esc(r.id)}" data-d="refusee">Refuser</button></div>` : ""}</div>`;
   const pend = all.filter(r => r.statut === "attente"), done = all.filter(r => r.statut !== "attente");
-  el.innerHTML = `<div class="bar"><div class="grow"><b>${isMgr() ? "Demandes de casier de tous les agents" : "Mes demandes de casier"}</b></div><button class="btn primary" data-act="new-demande">Nouvelle demande</button></div>` +
+  el.innerHTML = `<div class="bar"><div class="grow"><b>${can("demandes") ? "Demandes de casier de tous les agents" : "Mes demandes de casier"}</b></div><button class="btn primary" data-act="new-demande">Nouvelle demande</button></div>` +
     (!loaded.requests ? '<div class="panel empty">Chargement…</div>' : !all.length ? '<div class="panel empty"><b>Aucune demande</b>Une demande permet de faire ouvrir ou mettre à jour un casier par le créateur ou un gestionnaire.</div>' :
       `<h2 class="h2s">En attente (${pend.length})</h2><div class="panel">${pend.length ? pend.map(card).join("") : '<div class="empty">Rien en attente.</div>'}</div>` +
       (done.length ? `<h2 class="h2s">Traitées</h2><div class="panel">${done.map(card).join("")}</div>` : ""));
@@ -489,7 +581,7 @@ function updateAgents() {
   if (!el.dataset.ready) {
     el.dataset.ready = "1";
     el.innerHTML = `<div class="panes"><div><h2 class="h2s" style="margin-top:0">Comptes</h2><div class="panel" id="aglist"></div>
-      <h2 class="h2s">Promotions récentes</h2><div class="panel" id="promlist"></div></div>
+      <h2 class="h2s">Promotions récentes</h2><div class="panel" id="promlist"></div>${isCreateur() ? '<h2 class="h2s">Rôles et accès</h2><div class="panel" id="rolelist"></div>' : ""}</div>
       <div>${isCreateur() ? `<h2 class="h2s" style="margin-top:0">Inscription libre</h2><div class="panel detail" id="signup"></div><h2 class="h2s">Inviter des recrues</h2>` : `<h2 class="h2s" style="margin-top:0">Inviter des recrues</h2>`}<div class="panel detail">
         <p class="sub2" style="margin-top:0">Génère un code par recrue et envoie-le-lui. Elle crée elle-même son compte sur l'écran de connexion avec « J'ai un code d'invitation ». Chaque code ne marche qu'une seule fois.</p>
         <div class="row2"><div class="field"><label for="inv-role">Rôle de la recrue</label><select id="inv-role"><option value="gestionnaire">Gestionnaire (modifie les casiers, traite les demandes)</option><option value="agent">Agent (consulte, fait des demandes)</option></select></div>
@@ -501,10 +593,10 @@ function updateAgents() {
       <div class="field"><label for="a-pw">Mot de passe</label><input id="a-pw" name="pw" type="text" required minlength="6" autocomplete="off"></div>
       <p class="sub2">Pour changer un mot de passe, supprime le compte puis recrée-le avec un autre identifiant.</p><p class="err form-err"></p><button class="btn primary" type="submit">Créer le compte</button></form></div></div></div>`;
   }
-  $("#aglist").innerHTML = list.map(a => `<div class="req"><div class="top2"><b>${esc(a.name)}</b><span class="pill attente">${ROLE[a.role]}</span></div><div class="sub"><span class="mono">${esc(a.ident || "")}</span> · ${esc(a.grade || "")}</div>${isCreateur() ? `<div class="acts"><button class="btn small" data-act="promote" data-id="${esc(a.uid)}">Changer le grade</button>${a.role !== "createur" ? `<button class="btn small" data-act="set-role" data-id="${esc(a.uid)}" data-role="${a.role === "agent" ? "gestionnaire" : "agent"}">${a.role === "agent" ? "Passer gestionnaire" : "Passer agent"}</button><button class="btn small danger" data-act="del-agent" data-id="${esc(a.uid)}">Supprimer le compte</button>` : ""}</div>` : ""}</div>`).join("") || '<div class="empty">Aucun compte.</div>';
+  $("#aglist").innerHTML = list.map(a => `<div class="req"><div class="top2"><b>${esc(a.name)}</b><span class="pill attente">${ROLE[a.role]}</span></div><div class="sub"><span class="mono">${esc(a.ident || "")}</span> · ${esc(a.grade || "")}${a.matricule ? " · Mat. " + esc(a.matricule) : ""}${a.unite ? " · " + esc(uniteLabel(a)) : ""}${a.roleId && roles.get(a.roleId) ? " · " + esc(roles.get(a.roleId).name) : ""}</div><div class="acts"><button class="btn small" data-act="profil" data-id="${esc(a.uid)}">Carte</button></div>${isCreateur() ? `<div class="acts"><button class="btn small" data-act="agent-acces" data-id="${esc(a.uid)}">Unité et accès</button><button class="btn small" data-act="promote" data-id="${esc(a.uid)}">Changer le grade</button>${a.role !== "createur" ? `<button class="btn small" data-act="set-role" data-id="${esc(a.uid)}" data-role="${a.role === "agent" ? "gestionnaire" : "agent"}">${a.role === "agent" ? "Passer gestionnaire" : "Passer agent"}</button><button class="btn small danger" data-act="del-agent" data-id="${esc(a.uid)}">Supprimer le compte</button>` : ""}</div>` : ""}</div>`).join("") || '<div class="empty">Aucun compte.</div>';
   const pr = [...promotions.values()].sort((a, b) => (b.ts || 0) - (a.ts || 0)).slice(0, 15);
   $("#promlist").innerHTML = !loaded.promotions ? '<div class="empty">Chargement…</div>' : pr.length ? pr.map(p => `<div class="req"><div class="top2"><span><b>${esc(p.name)}</b> : ${esc(p.from || "—")} → <b>${esc(p.to)}</b></span><span class="sub">${fmt(p.ts)}</span></div><div class="sub">Par ${esc(p.by)}${p.note ? " — " + esc(p.note) : ""}</div></div>`).join("") : '<div class="empty">Aucune promotion enregistrée.</div>';
-  renderSignup(); renderInvites();
+  renderSignup(); renderInvites(); renderRoles();
 }
 function renderSignup() {
   const el = $("#signup"); if (!el) return;
@@ -544,6 +636,10 @@ function actText(a) {
     case "mandat_emis": return `a émis un mandat contre <b>${l}</b>`;
     case "mandat_clos": return `a clôturé le mandat contre <b>${l}</b>`;
     case "rapport_cree": return `a rédigé un rapport : <b>${l}</b>`;
+    case "service_debut": return "a pris son service";
+    case "service_fin": return `a arrêté son service${l ? " (<b>" + l + "</b>)" : ""}`;
+    case "permis_modifie": return `a modifié le permis de <b>${l}</b>`;
+    case "avertissement": return `a noté un avertissement : <b>${l}</b>`;
     default: return esc(a.action || "");
   }
 }
@@ -571,13 +667,14 @@ function updateActivite() {
     else if (a.action === "demande_traitee") s.dem++;
     if ((a.ts || 0) > s.last) s.last = a.ts;
   });
-  const rows = [...stats.entries()].map(([uid, s]) => Object.assign({ uid }, s, { total: s.cree + s.modif + s.inf + s.rap + s.dem }))
+  const wk0 = weekStart();
+  const rows = [...stats.entries()].map(([uid, s]) => Object.assign({ uid }, s, { svcW: svcMinutes(uid, wk0), svcP: svcMinutes(uid, since), warn: [...warnings.values()].filter(w => w.uid === uid).length, on: service.has(uid), total: s.cree + s.modif + s.inf + s.rap + s.dem }))
     .sort((a, b) => b.total - a.total || (a.name || "").localeCompare(b.name || "", "fr"));
   const journal = entries.filter(a => actAgent === "all" || a.uid === actAgent).slice(0, 100);
   const who = actAgent === "all" ? null : stats.get(actAgent);
-  body.innerHTML = `<div class="panel tblwrap"><table class="tbl"><thead><tr><th>Agent</th><th>Fiches créées</th><th>Fiches modifiées</th><th>Infractions</th><th>Rapports</th><th>Demandes</th><th>Total</th><th>Dernière activité</th><th></th></tr></thead><tbody>` +
-    rows.map(r => `<tr><td><button class="linkbtn" data-act="act-filter" data-uid="${esc(r.uid)}">${esc(r.name)}</button><div class="sub2">${esc(r.grade || "")}</div></td><td>${r.cree}</td><td>${r.modif}</td><td>${r.inf}</td><td>${r.rap}</td><td>${r.dem}</td><td class="tot">${r.total}</td><td>${r.last ? fmt(r.last) : "—"}</td><td>${r.known ? `<button class="btn small" data-act="promote" data-id="${esc(r.uid)}">Grade</button>` : ""}</td></tr>`).join("") +
-    `</tbody></table></div><p class="sub2" style="margin:8px 2px 0">Le total additionne fiches créées, fiches modifiées, infractions ajoutées, rapports et demandes traitées. Clique sur un nom pour voir son journal. Les 2 000 dernières actions sont prises en compte.</p>
+  body.innerHTML = `<div class="panel tblwrap"><table class="tbl"><thead><tr><th>Agent</th><th>Fiches créées</th><th>Fiches modifiées</th><th>Infractions</th><th>Rapports</th><th>Demandes</th><th>Total</th><th>Service (période)</th><th>Service (semaine)</th><th>Avert.</th><th>Dernière activité</th><th></th></tr></thead><tbody>` +
+    rows.map(r => `<tr><td><button class="linkbtn" data-act="act-filter" data-uid="${esc(r.uid)}">${esc(r.name)}</button><div class="sub2">${esc(r.grade || "")}</div></td><td>${r.cree}</td><td>${r.modif}</td><td>${r.inf}</td><td>${r.rap}</td><td>${r.dem}</td><td class="tot">${r.total}</td><td>${fmtDur(r.svcP)}</td><td>${r.known ? `<span class="pill ${r.svcW >= SERVICE_OBJ ? "libre" : "recherche"}">${fmtDur(r.svcW)}</span>${r.on ? ' <span class="chip"><i class="dot"></i>en service</span>' : ""}` : "—"}</td><td>${r.warn || "—"}</td><td>${r.last ? fmt(r.last) : "—"}</td><td>${r.known ? `<button class="btn small" data-act="promote" data-id="${esc(r.uid)}">Grade</button> <button class="btn small danger" data-act="warn" data-id="${esc(r.uid)}">Avertir</button>` : ""}</td></tr>`).join("") +
+    `</tbody></table></div><p class="sub2" style="margin:8px 2px 0">Le total additionne fiches créées, fiches modifiées, infractions ajoutées, rapports et demandes traitées. Clique sur un nom pour voir son journal. Les 2 000 dernières actions sont prises en compte. Le service de la semaine (depuis lundi) est en rouge sous ${fmtDur(SERVICE_OBJ)} : c'est un signal, la sanction reste ta décision (bouton « Avertir »).</p>
     <div class="sect"><h3>${who ? "Journal de " + esc(who.name) : "Journal"}</h3>${who ? '<button class="btn small" data-act="act-clear">Voir tout le monde</button>' : ""}</div>
     <div class="panel">${journal.length ? journal.map(a => `<div class="req"><div class="top2"><span><b>${esc(a.name)}</b> ${actText(a)}</span><span class="sub">${fmt(a.ts)}</span></div></div>`).join("") : '<div class="empty"><b>Aucune action</b>Rien sur cette période.</div>'}</div>`;
 }
@@ -735,6 +832,36 @@ const handlers = {
     batch.set(doc(collection(db, "promotions")), { uid: ds.id, name: a.name, from: a.grade || "", to: fd.grade, by: me.name, note: fd.note.trim(), ts: Date.now() });
     await batch.commit(); closeModal(); toast("Grade modifié.");
   },
+  async permis(fd, ds) {
+    const rid = ds.id || matchOwner(fd.cible).id, r = records.get(rid); if (!r) throw new Error("Choisis une fiche dans la liste proposée.");
+    const st = fd.statut, motif = (fd.motif || "").trim(); if (st === "suspendu" && !motif) throw new Error("Indique le motif du retrait.");
+    const now = Date.now(), entry = { statut: st, motif, duree: (fd.duree || "").trim(), by: me.name, at: now }, batch = writeBatch(db);
+    batch.update(doc(db, "records", rid), { permis: entry, permisLog: arrayUnion(entry), updatedBy: me.name, updatedByUid: me.uid, updatedAt: now });
+    logAct(batch, "permis_modifie", recLabel(r) + " · " + PERMIS[st].toLowerCase());
+    await batch.commit(); closeModal(); toast("Permis : " + PERMIS[st].toLowerCase() + ".");
+  },
+  async role(fd, ds) {
+    const name = fd.name.trim(); if (!name) throw new Error("Donne un nom au rôle.");
+    const perms = {}; PERMS.forEach(p => { perms[p[0]] = !!fd["p_" + p[0]]; });
+    await setDoc(ds.id ? doc(db, "roles", ds.id) : doc(collection(db, "roles")), { name, perms, limite: !!fd.limite, by: me.name, ts: Date.now() });
+    closeModal(); toast("Rôle enregistré.");
+  },
+  async agentacces(fd, ds) {
+    await updateDoc(doc(db, "agents", ds.id), { roleId: fd.roleId || "", unite: fd.unite || "", fonction: fd.unite ? fd.fonction : "" });
+    closeModal(); toast("Accès enregistrés.");
+  },
+  async unitadd(fd, ds) {
+    if (!fd.uid) throw new Error("Choisis un agent.");
+    await updateDoc(doc(db, "agents", fd.uid), { unite: ds.id, fonction: fd.fonction }); toast("Membre ajouté à " + ds.id + ".");
+  },
+  async avertissement(fd, ds) {
+    const a = agents.get(ds.id); if (!a) throw new Error("Compte introuvable.");
+    const motif = fd.motif.trim(); if (!motif) throw new Error("Indique le motif.");
+    const batch = writeBatch(db);
+    batch.set(doc(collection(db, "warnings")), { uid: ds.id, name: a.name, motif, by: me.name, ts: Date.now() });
+    logAct(batch, "avertissement", a.name + " : " + motif);
+    await batch.commit(); closeModal(); toast("Avertissement noté.");
+  },
   async annonce(fd) {
     await setDoc(doc(db, "meta", "announcement"), { text: fd.text.trim(), by: me.name, ts: Date.now() });
     closeModal(); toast(fd.text.trim() ? "Annonce publiée." : "Annonce retirée.");
@@ -768,6 +895,9 @@ document.addEventListener("input", e => {
   else if (t.id === "vq") { vq = t.value; updateVehicules(); }
   else if (t.id === "wq") { wq = t.value; updateMandats(); }
   else if (t.id === "rq") { rq = t.value; updateRapports(); }
+  else if (t.id === "pq") { pubQuery = t.value; updatePubList(); }
+  else if (t.id === "cq") { codeQ = t.value; updateCodeList(); }
+  else if (t.id === "perq") { perQ = t.value; updatePermis(); }
   else if (t.id === "f-nom" || t.id === "f-prenom") {
     const form = t.closest("form"); form.dataset.dupok = "";
     if (!form.dataset.id) { const b = form.querySelector("[type=submit]"); if (b) b.textContent = "Enregistrer"; }
@@ -779,6 +909,7 @@ document.addEventListener("change", e => {
   const t = e.target;
   if (t.id === "flt") { filter = t.value; updateList(); }
   else if (t.id === "act-period") { actPeriod = t.value; updateActivite(); }
+  else if (t.id === "perf") { perF = t.value; updatePermis(); }
   else if (t.id === "photo-in") { const f = t.files && t.files[0]; t.value = ""; if (f) uploadPhoto(f).catch(err => toast(errMsg(err))); }
   else if (t.id === "su-role") setDoc(doc(db, "meta", "settings"), { signupOpen: !!settings.signupOpen, signupRole: t.value }).then(() => toast("Rôle des inscrits modifié.")).catch(err => toast(errMsg(err)));
   else if (t.classList && t.classList.contains("l-code")) recalcLine(t.closest(".line"), true);
@@ -843,6 +974,28 @@ document.addEventListener("click", async e => {
     else if (act === "del-rep") { await deleteDoc(doc(db, "reports", id)); confirmKey = ""; toast("Rapport supprimé."); }
     else if (act === "edit-annonce") openModal(`<h2>Annonce</h2><form data-form="annonce"><div class="field"><label for="an-text">Message affiché à tous en haut du site</label><textarea id="an-text" name="text" maxlength="500" placeholder="Laisse vide pour retirer l'annonce."></textarea></div><p class="err form-err"></p><div class="mfoot"><button class="btn" type="button" data-act="close">Annuler</button><button class="btn primary" type="submit">Publier</button></div></form>`);
     else if (act === "promote") promoForm(id);
+    else if (act === "warn") warnForm(id);
+    else if (act === "svc-toggle") await toggleService();
+    else if (act === "svc-close") await endService(id);
+    else if (act === "permis-retrait") permisForm(t.dataset.rid || selectedId, "suspendu");
+    else if (act === "permis-new") permisForm(null, "valide");
+    else if (act === "permis-set") {
+      const rid = t.dataset.rid || selectedId, r = records.get(rid), st = t.dataset.st, now = Date.now(), batch = writeBatch(db), entry = { statut: st, motif: "", duree: "", by: me.name, at: now };
+      batch.update(doc(db, "records", rid), { permis: entry, permisLog: arrayUnion(entry), updatedBy: me.name, updatedByUid: me.uid, updatedAt: now });
+      logAct(batch, "permis_modifie", recLabel(r) + " · " + PERMIS[st].toLowerCase()); await batch.commit(); toast("Permis : " + PERMIS[st].toLowerCase() + ".");
+    }
+    else if (act === "pub") renderPublic(t.dataset.page);
+    else if (act === "pub-sel") { pubSel = id; updatePubList(); updatePubDetail(); if (window.innerWidth <= 820) $("#pubdetail").scrollIntoView({ behavior: "smooth", block: "start" }); }
+    else if (act === "profil") { profilUid = id; tab = "profil"; renderTab(); window.scrollTo(0, 0); }
+    else if (act === "unite-open") { uniteSel = id; updateUnites(); }
+    else if (act === "unite-back") { uniteSel = null; updateUnites(); }
+    else if (act === "unit-remove") { await updateDoc(doc(db, "agents", id), { unite: "", fonction: "" }); toast("Retiré de l'unité."); }
+    else if (act === "quick-fiche") { tab = "fiches"; confirmKey = ""; renderTab(); ficheForm(); }
+    else if (act === "quick-rep") { tab = "rapports"; renderTab(); repForm(); }
+    else if (act === "role-new") roleForm();
+    else if (act === "role-edit") roleForm(id);
+    else if (act === "del-role") { await deleteDoc(doc(db, "roles", id)); confirmKey = ""; toast("Rôle supprimé."); }
+    else if (act === "agent-acces") agentAcces(id);
     else if (act === "gate-join") { gateError = ""; renderGate("join"); }
     else if (act === "gate-login") { gateError = ""; renderGate("login"); }
     else if (act === "gen-invite") { const code = makeCode(); await setDoc(doc(db, "invites", code), { role: $("#inv-role").value, used: false, createdBy: me.name, createdByUid: me.uid, ts: Date.now() }); toast("Code créé : " + code); }
@@ -865,6 +1018,234 @@ document.addEventListener("click", async e => {
   } catch (err) { toast(errMsg(err)); }
 });
 
+/* ---------- icônes ---------- */
+const ICONS = {
+  power: '<path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  filePlus: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M12 11v6M9 14h6"/>',
+  doc: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/>',
+  pen: '<path d="M4 20l1-4L16 5l3 3L8 19z"/><path d="M14 7l3 3"/>',
+  inbox: '<path d="M4 13l2-8h12l2 8"/><path d="M4 13v6h16v-6h-5l-1 2h-4l-1-2z"/>',
+  car: '<path d="M4 15l1.5-5a2 2 0 0 1 2-1.5h9a2 2 0 0 1 2 1.5L20 15v4h-2.5v-1.5h-11V19H4z"/><path d="M4 15h16"/>',
+  alert: '<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18v.01"/>',
+  card: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="11" r="2"/><path d="M6 16c.6-1.6 1.7-2.5 3-2.5s2.4.9 3 2.5M14 10h4M14 14h4"/>',
+  shield: '<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/>',
+  users: '<circle cx="9" cy="8" r="3"/><path d="M3 20c.5-3.5 3-5.5 6-5.5s5.5 2 6 5.5"/><circle cx="17" cy="9" r="2.4"/><path d="M16.5 14.6c2.6.1 4.1 1.8 4.5 4.4"/>',
+  user: '<circle cx="12" cy="8" r="4"/><path d="M4 21c1-4.5 4-7 8-7s7 2.5 8 7"/>',
+  scale: '<path d="M12 4v16M6 20h12M5 7h14"/><path d="M5 7l-3 7a3.5 3.5 0 0 0 6 0zM19 7l-3 7a3.5 3.5 0 0 0 6 0z"/>',
+  chart: '<path d="M4 20V4M4 20h16M8 16v-5M12 16V8M16 16v-3"/>',
+  trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/>'
+};
+const icon = n => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[n] || ""}</svg>`;
+const hasTab = id => TABS().some(t => t[0] === id);
+
+/* ---------- code pénal (public et interne) ---------- */
+const REGLES = [
+  ["Cumul", "Les peines s'additionnent, dans la limite de " + MAX_PRISON + " minutes de prison."],
+  ["Qualification", "Pour un même acte, on retient seulement la forme la plus grave."],
+  ["Tentative", "La peine est réduite de moitié."],
+  ["Complicité", "Même peine que l'auteur."],
+  ["Récidive", "Peine majorée de 50 %, plafonnée à " + MAX_PRISON + " min et " + euro(MAX_RECID_AMENDE) + " par infraction."],
+  ["Saisie", "Toute arme ou drogue illégale est confisquée."]
+];
+function codeListHtml(q) {
+  const n = nrm(q);
+  const out = CODE.map(([cat, items]) => {
+    const rows = items.filter(it => !n || nrm(it[0]).includes(n) || nrm(cat).includes(n));
+    return rows.length ? `<h3 class="codecat">${esc(cat)}</h3><div class="panel tblwrap"><table class="tbl code"><thead><tr><th>Infraction</th><th>Prison</th><th>Amende</th></tr></thead><tbody>${rows.map(it => `<tr><td>${esc(it[0])}</td><td>${it[1] ? it[1] + " min" : "—"}</td><td>${euro(it[2])}</td></tr>`).join("")}</tbody></table></div>` : "";
+  }).join("");
+  return out || '<div class="panel empty"><b>Aucune infraction trouvée</b>Essaie un autre mot.</div>';
+}
+function codePageHtml() {
+  return `<div class="regles">${REGLES.map(r => `<div class="regle"><b>${r[0]}</b><span>${r[1]}</span></div>`).join("")}</div>
+    <div class="bar"><div class="grow"><input id="cq" type="search" aria-label="Rechercher une infraction" placeholder="Rechercher une infraction" value="${esc(codeQ)}"></div></div><div id="codelist">${codeListHtml(codeQ)}</div>`;
+}
+function updateCodeList() { const e = $("#codelist"); if (e) e.innerHTML = codeListHtml(codeQ); }
+function updateCodeInterne() { const el = $("#cod"); if (el) el.innerHTML = `<h2 class="h2s" style="margin-top:0">Code pénal</h2>` + codePageHtml(); }
+
+/* ---------- accueil public ---------- */
+function pubNav(page) {
+  return `<header class="pubnav"><div class="wrap pubnav-in"><button class="brand pubbrand" data-act="pub" data-page="home">${BADGE}<div><b>Forces de l'Ordre</b><small>Golden Town · RP</small></div></button>
+    <nav class="publinks" aria-label="Pages publiques"><button class="${page === "code" ? "on" : ""}" data-act="pub" data-page="code">Code pénal</button><button class="${page === "casier" ? "on" : ""}" data-act="pub" data-page="casier">Casier judiciaire</button></nav>
+    <button class="btn pubcta" data-act="pub" data-page="login">Espace policier</button></div></header>`;
+}
+function pubHome() {
+  const card = (cls, ic, t, s, pg) => `<button class="qcard ${cls}" data-act="pub" data-page="${pg}"><span class="qic">${icon(ic)}</span><span class="qtx"><b>${t}</b><small>${s}</small></span><span class="qar" aria-hidden="true">→</span></button>`;
+  return `<section class="hero"><div class="wrap">
+    <span class="herotag"><i></i>${settings.signupOpen ? "Recrutement ouvert" : "Forces de l'ordre · RP"}</span>
+    <h1>Au service de <em>Golden Town</em>, jour et nuit.</h1><div class="goldline"></div>
+    <p class="herotx">Les forces de l'ordre de Golden Town RP : consultez le code pénal, retrouvez un casier judiciaire et rejoignez nos rangs.</p>
+    <div class="heroacts"><button class="btn cta" data-act="pub" data-page="casier">Casier judiciaire</button><button class="btn ghostl" data-act="pub" data-page="join">Nous rejoindre →</button></div>
+    <div class="quick"><div class="quick-h"><span class="quick-badge">${BADGE}</span><div><small>Accès rapide</small><b>Que souhaitez-vous faire ?</b></div></div>
+      ${card("blue", "folder", "Casier judiciaire", "Recherche par nom ou par numéro de dossier", "casier")}
+      ${card("gold", "scale", "Code pénal", "Infractions, peines et amendes", "code")}
+      ${card("red", "shield", "Espace policier", "Connexion réservée aux agents", "login")}
+      <p class="urg">Urgence réelle ? Composez le 17 ou le 112. Ce site est un jeu de rôle.</p></div>
+  </div></section>`;
+}
+function pubCode() { return `<main class="pubmain"><div class="wrap"><h1 class="ph">Code pénal</h1><p class="sub2">Peines et amendes en vigueur à Golden Town. Les montants sont indicatifs, le juge RP décide.</p>${codePageHtml()}</div></main>`; }
+function pubCasier() {
+  return `<main class="pubmain"><div class="wrap"><h1 class="ph">Casier judiciaire</h1><p class="sub2">Entre un nom, un prénom ou un numéro de dossier. Personnages et données entièrement fictifs.</p>
+    <div class="bar"><div class="grow"><input id="pq" type="search" aria-label="Rechercher un casier" placeholder="Ex. Dupont Jean, ou GT-12345" value="${esc(pubQuery)}"></div></div>
+    <div class="panes"><div class="panel list" id="publist"></div><div class="panel" id="pubdetail"></div></div></div></main>`;
+}
+async function loadPubRecords() {
+  pubErr = "";
+  try { const snap = await getDocs(query(collection(db, "records"), limit(500))); pubRecords = []; snap.forEach(d => pubRecords.push(Object.assign({ id: d.id }, d.data()))); }
+  catch (e) { pubErr = "La consultation est indisponible pour le moment."; pubRecords = []; }
+  if (pubPage === "casier") { updatePubList(); updatePubDetail(); }
+}
+function updatePubList() {
+  const el = $("#publist"); if (!el) return;
+  if (pubRecords === null) { el.innerHTML = '<div class="empty">Chargement…</div>'; return; }
+  if (pubErr) { el.innerHTML = `<div class="empty"><b>${esc(pubErr)}</b></div>`; return; }
+  const q = nrm(pubQuery);
+  if (q.length < 2) { el.innerHTML = '<div class="empty"><b>Recherche un casier</b>Tape au moins 2 lettres.</div>'; return; }
+  const items = pubRecords.filter(r => !r.deleted && nrm(r.nom + " " + r.prenom + " " + r.prenom + " " + r.nom + " " + r.ref).includes(q)).sort((a, b) => (a.nom || "").localeCompare(b.nom || "", "fr")).slice(0, 40);
+  el.innerHTML = items.length ? items.map(r => `<button class="item" data-act="pub-sel" data-id="${esc(r.id)}" aria-current="${r.id === pubSel}"><div class="nm">${esc(r.nom)} ${esc(r.prenom)}</div><div class="meta"><span class="mono">${esc(r.ref)} · ${(r.infractions || []).length} infr.</span><span class="pill ${slug(r.statut)}">${esc(r.statut)}</span></div></button>`).join("") : '<div class="empty"><b>Aucun résultat</b>Vérifie l\'orthographe du nom.</div>';
+}
+function updatePubDetail() {
+  const el = $("#pubdetail"); if (!el) return;
+  const r = (pubRecords || []).find(x => x.id === pubSel);
+  if (!r || r.deleted) { el.innerHTML = '<div class="empty"><b>Aucun casier ouvert</b>Choisis un nom dans les résultats.</div>'; return; }
+  const inf = (r.infractions || []).slice().sort((a, b) => (b.ts || 0) - (a.ts || 0)), total = inf.reduce((s, i) => s + (Number(i.amende) || 0), 0);
+  el.innerHTML = `<div class="detail"><div class="dhead"><div><div class="mono">${esc(r.ref)}</div><h2>${esc(r.nom)} ${esc(r.prenom)}</h2></div><span class="pill ${slug(r.statut)}">${esc(r.statut)}</span></div>
+    <dl class="facts"><div><dt>Naissance</dt><dd>${esc(r.naissance || "Non renseignée")}</dd></div><div><dt>Infractions</dt><dd>${inf.length}</dd></div>
+    <div><dt>Permis</dt><dd>${r.permis && r.permis.statut ? `<span class="pill ${PERMIS_PILL[r.permis.statut]}">${PERMIS[r.permis.statut]}</span>` : '<span class="sub2">Non renseigné</span>'}</dd></div></dl>
+    <div class="sect"><h3>Casier judiciaire</h3></div>
+    ${inf.length ? inf.map(i => `<div class="inf pubinf"><div class="d mono">${esc(i.date || "")}</div><div><div class="nature">${esc(i.nature)}${i.tentative ? " (tentative)" : ""}${i.recidive ? " · récidive" : ""}</div>${i.prison ? `<p>Prison : ${esc(i.prison)} min</p>` : ""}</div><div class="amt mono">${i.amende ? euro(i.amende) : "—"}</div></div>`).join("") + `<div class="total"><span>Total des amendes</span><span class="mono">${euro(total)}</span></div>` : '<div class="empty">Casier vierge.</div>'}</div>`;
+}
+function renderPublic(page) {
+  pubPage = page;
+  if (page === "login" || page === "join") { gateError = ""; renderGate(page); return; }
+  const body = page === "code" ? pubCode() : page === "casier" ? pubCasier() : pubHome();
+  $("#app").innerHTML = `<div class="pub">${pubNav(page)}${body}<p class="pubfoot">Site de jeu de rôle (RP) · Golden Town est une ville fictive · Aucun lien avec une administration réelle · Urgence réelle : 17 ou 112</p></div>`;
+  if (page === "casier") { if (pubRecords === null) loadPubRecords(); updatePubList(); updatePubDetail(); }
+  window.scrollTo(0, 0);
+}
+
+/* ---------- espace policier : accueil en ronds ---------- */
+function updateAccueil() {
+  const el = $("#home"); if (!el) return;
+  const on = service.get(me.uid), lim = limited(), ok = p => !lim || can(p);
+  const pend = [...requests.values()].filter(r => r.statut === "attente").length, wars = activeWarrants().length;
+  const T = [{ l: on ? "Arrêter mon service" : "Prendre mon service", i: "power", a: "svc-toggle", c: on ? "on" : "" }];
+  if (can("casiers") && ok("casiers")) T.push({ l: "Créer un casier", i: "filePlus", a: "quick-fiche" });
+  if (ok("casiers")) T.push({ l: "Casiers", i: "folder", t: "fiches" });
+  if (ok("rapports")) T.push({ l: "Faire un rapport", i: "pen", a: "quick-rep" }, { l: "Rapports", i: "doc", t: "rapports" });
+  if (ok("demandes")) T.push({ l: "Demandes", i: "inbox", t: "demandes", n: pend });
+  if (ok("vehicules")) T.push({ l: "Véhicules", i: "car", t: "vehicules" });
+  if (ok("mandats")) T.push({ l: "Mandats", i: "alert", t: "mandats", n: wars });
+  if (ok("permis")) T.push({ l: "Permis", i: "card", t: "permis" });
+  if (!lim) T.push({ l: "Unités", i: "shield", t: "unites" });
+  T.push({ l: "Code pénal", i: "scale", t: "code" }, { l: "Ma carte", i: "user", a: "profil", id: me.uid });
+  if (isMgr()) T.push({ l: "Agents", i: "users", t: "agents" });
+  if (isCreateur()) T.push({ l: "Activité", i: "chart", t: "activite" }, { l: "Corbeille", i: "trash", t: "corbeille" });
+  el.innerHTML = `<div class="hubhead"><span class="avatar">${esc(initials(me.name))}</span><div><h2>${esc(me.name)}</h2><div class="sub2">${esc(me.grade || ROLE[me.role])}${me.matricule ? " · Matricule " + esc(me.matricule) : ""}${me.unite ? " · " + esc(uniteLabel(me)) : ""}</div></div></div>
+    <div class="ronds">${T.map(x => `<button class="rond ${x.c || ""}" data-act="${x.a || "tab"}"${x.t ? ` data-tab="${x.t}"` : ""}${x.id ? ` data-id="${esc(x.id)}"` : ""}><span class="disc">${icon(x.i)}${x.n ? `<span class="badge">${x.n}</span>` : ""}</span><span class="lbl">${x.l}</span></button>`).join("")}</div>`;
+}
+
+/* ---------- permis : rubrique, actions, historique ---------- */
+function permisActions(rid, r) {
+  const st = r.permis && r.permis.statut;
+  return `<div class="acts">${st !== "valide" ? `<button class="btn small" data-act="permis-set" data-rid="${esc(rid)}" data-st="valide">${st ? "Rétablir le permis" : "Permis valide"}</button>` : ""}${st !== "suspendu" ? `<button class="btn small danger" data-act="permis-retrait" data-rid="${esc(rid)}">Retirer le permis</button>` : ""}${st !== "sans" ? `<button class="btn small" data-act="permis-set" data-rid="${esc(rid)}" data-st="sans">Sans permis</button>` : ""}</div>`;
+}
+function permisLogHtml(r) {
+  const l = (r.permisLog || []).slice().sort((a, b) => (b.at || 0) - (a.at || 0)).slice(0, 12);
+  return l.length ? `<details class="permlog"><summary>Historique du permis (${(r.permisLog || []).length})</summary>${l.map(e => `<div class="sub2">${fmt(e.at)} · <b>${esc(PERMIS[e.statut] || e.statut)}</b> par ${esc(e.by)}${e.motif ? " — " + esc(e.motif) : ""}${e.duree ? " (" + esc(e.duree) + ")" : ""}</div>`).join("")}</details>` : "";
+}
+function permisForm(rid, st) {
+  const r = rid ? records.get(rid) : null;
+  openModal(`<h2>${st === "suspendu" ? "Retirer le permis" : "Enregistrer un permis"}</h2>${r ? `<p class="sub2" style="margin-top:0">${esc(r.nom)} ${esc(r.prenom)}</p>` : ""}<form data-form="permis" data-id="${esc(rid || "")}">
+    ${r ? "" : `<div class="field"><label for="pm-cible">Personne (fiche existante)</label><input id="pm-cible" name="cible" list="fiche-list" required placeholder="Nom et prénom">${ownerDatalist()}</div>`}
+    <div class="field"><label for="pm-st">Statut du permis</label><select id="pm-st" name="statut">${Object.keys(PERMIS).map(k => `<option value="${k}"${k === st ? " selected" : ""}>${PERMIS[k]}</option>`).join("")}</select></div>
+    <div class="field"><label for="pm-motif">Motif (obligatoire pour un retrait)</label><input id="pm-motif" name="motif" maxlength="160" placeholder="ex. Excès de vitesse de 30 km/h ou plus"></div>
+    <div class="field"><label for="pm-duree">Durée</label><input id="pm-duree" name="duree" maxlength="60" placeholder="ex. 7 jours, jusqu'au passage en auto-école"></div>
+    <p class="err form-err"></p><div class="mfoot"><button class="btn" type="button" data-act="close">Annuler</button><button class="btn primary" type="submit">Enregistrer</button></div></form>`);
+}
+function updatePermis() {
+  const el = $("#per"); if (!el) return;
+  if (!el.dataset.ready) {
+    el.dataset.ready = "1";
+    el.innerHTML = `<div class="bar"><div class="grow"><input id="perq" type="search" aria-label="Rechercher" placeholder="Rechercher un nom" value="${esc(perQ)}"></div>
+      <select id="perf" style="width:auto" aria-label="Filtrer par statut"><option value="all">Tous les permis</option><option value="valide">Valides</option><option value="suspendu">Suspendus</option><option value="sans">Sans permis</option></select>
+      ${can("permis") ? '<button class="btn primary" data-act="permis-new">Enregistrer un permis</button>' : ""}</div><div class="panel" id="perlist"></div>
+      <p class="sub2" style="margin:8px 2px 0">Cette liste montre les personnes dont le permis a été saisi, retiré ou rétabli, avec l'agent qui a fait l'action.</p>`;
+    $("#perf").value = perF;
+  }
+  const q = nrm(perQ);
+  const items = liveRecords().filter(([, r]) => r.permis && r.permis.statut && (perF === "all" || r.permis.statut === perF) && (!q || nrm(r.nom + r.prenom + r.prenom + r.nom).includes(q)))
+    .sort((a, b) => (b[1].permis.at || 0) - (a[1].permis.at || 0));
+  $("#perlist").innerHTML = !loaded.records ? '<div class="empty">Chargement…</div>' : items.length ? items.map(([id, r]) => `<div class="req"><div class="top2">${hasTab("fiches") ? `<button class="linkbtn" data-act="open-fiche" data-id="${esc(id)}"><b>${esc(r.nom)} ${esc(r.prenom)}</b></button>` : `<b>${esc(r.nom)} ${esc(r.prenom)}</b>`}<span class="pill ${PERMIS_PILL[r.permis.statut]}">${PERMIS[r.permis.statut]}</span></div>
+    ${r.permis.motif ? `<p>${esc(r.permis.motif)}${r.permis.duree ? " · " + esc(r.permis.duree) : ""}</p>` : ""}<div class="sub">Dernière action : ${esc(r.permis.by || "—")} · ${fmt(r.permis.at)}</div>${permisLogHtml(r)}${can("permis") ? permisActions(id, r) : ""}</div>`).join("") : '<div class="empty"><b>Aucun permis enregistré</b>Ils apparaissent ici dès qu\'un permis est saisi sur une fiche.</div>';
+}
+
+/* ---------- unités ---------- */
+const FONC_ORDER = { Commandant: 0, Adjoint: 1, Membre: 2 };
+function agentRow(a, extra) {
+  const on = service.has(a.uid);
+  return `<div class="req mrow"><span class="avatar sm">${esc(initials(a.name))}</span><div class="mgrow"><b>${esc(a.name)}</b>${on ? ' <span class="chip"><i class="dot"></i>en service</span>' : ""}<div class="sub">${esc(a.grade || "")}${a.matricule ? " · Mat. " + esc(a.matricule) : ""}${a.unite ? " · " + esc(uniteLabel(a)) : ""}</div></div><div class="acts" style="margin:0"><button class="btn small" data-act="profil" data-id="${esc(a.uid)}">Carte</button>${extra || ""}</div></div>`;
+}
+function updateUnites() {
+  const el = $("#uni"); if (!el) return;
+  const all = [...agents.entries()].map(([uid, a]) => Object.assign({ uid }, a));
+  if (!uniteSel) {
+    el.innerHTML = `<h2 class="h2s" style="margin-top:0">Unités</h2><div class="ucards">${UNITES.map(u => {
+      const m = all.filter(a => a.unite === u.id), chef = m.find(a => a.fonction === "Commandant");
+      return `<button class="ucard" data-act="unite-open" data-id="${u.id}"><span class="uname">${u.id}</span><b>${esc(u.nom)}</b><p>${esc(u.desc)}</p><div class="umeta"><span>${chef ? "Commandant : " + esc(chef.name) : "Pas de commandant"}</span><span>${m.length} membre${m.length > 1 ? "s" : ""} · ${m.filter(a => service.has(a.uid)).length} en service</span></div></button>`;
+    }).join("")}</div>`;
+    return;
+  }
+  const u = UNITES.find(x => x.id === uniteSel); if (!u) { uniteSel = null; updateUnites(); return; }
+  const m = all.filter(a => a.unite === u.id).sort((a, b) => (FONC_ORDER[a.fonction] ?? 2) - (FONC_ORDER[b.fonction] ?? 2) || (a.name || "").localeCompare(b.name || "", "fr"));
+  const free = all.filter(a => a.unite !== u.id).sort((a, b) => (a.name || "").localeCompare(b.name || "", "fr"));
+  el.innerHTML = `<div class="bar"><button class="btn small" data-act="unite-back">← Toutes les unités</button></div><div class="uhead"><span class="uname big">${u.id}</span><div><h2>${esc(u.nom)}</h2><p class="sub2">${esc(u.desc)}</p></div></div>
+    <div class="panel">${m.length ? m.map(a => `<div class="fonc-tag sub2">${esc(a.fonction || "Membre")}</div>` + agentRow(a, isCreateur() ? `<button class="btn small danger" data-act="unit-remove" data-id="${esc(a.uid)}">Retirer</button>` : "")).join("") : '<div class="empty"><b>Aucun membre</b>Le créateur peut en ajouter ci-dessous.</div>'}</div>
+    ${isCreateur() ? `<h2 class="h2s">Ajouter un membre</h2><div class="panel detail"><form data-form="unitadd" data-id="${u.id}"><div class="row2"><div class="field"><label for="ua-agent">Agent</label><select id="ua-agent" name="uid">${free.map(a => `<option value="${esc(a.uid)}">${esc(a.name)}${a.unite ? " (" + esc(a.unite) + ")" : ""}</option>`).join("")}</select></div>
+      <div class="field"><label for="ua-fonc">Fonction</label><select id="ua-fonc" name="fonction">${FONCTIONS.map(f => `<option>${f}</option>`).join("")}</select></div></div><p class="err form-err"></p><button class="btn primary" type="submit">Ajouter à ${u.id}</button></form></div>` : ""}`;
+}
+
+/* ---------- carte professionnelle ---------- */
+function updateProfil() {
+  const el = $("#pro"); if (!el) return;
+  const a = agents.get(profilUid);
+  if (!a) { el.innerHTML = '<div class="empty"><b>Agent introuvable</b></div>'; return; }
+  const on = service.get(profilUid), rl = a.roleId ? roles.get(a.roleId) : null, seeStats = profilUid === me.uid || isCreateur();
+  const wk = seeStats ? svcMinutes(profilUid, weekStart()) : null;
+  el.innerHTML = `<div class="bar"><button class="btn small" data-act="tab" data-tab="accueil">← Accueil</button>${isCreateur() ? `<button class="btn small" data-act="agent-acces" data-id="${esc(profilUid)}">Unité et accès</button>` : ""}</div>
+    <div class="idcard"><div class="idtop">${BADGE}<div><small>Golden Town · RP</small><b>Carte professionnelle</b></div><span class="idmat">${a.matricule ? "N° " + esc(a.matricule) : "N° —"}</span></div>
+      <div class="idbody"><span class="avatar big">${esc(initials(a.name))}</span><div><h2>${esc(a.name)}</h2><div class="idgrade">${esc(a.grade || ROLE[a.role])}</div>${a.unite ? `<div class="idunit">${esc(uniteLabel(a))}</div>` : ""}</div></div>
+      <dl class="facts idfacts"><div><dt>Matricule</dt><dd class="mono">${esc(a.matricule || "—")}</dd></div><div><dt>Statut</dt><dd>${on ? `<span class="pill libre">En service depuis ${fmtHour(on.start)}</span>` : '<span class="pill attente">Hors service</span>'}</dd></div>
+      <div><dt>Fonction</dt><dd>${esc(ROLE[a.role])}${rl ? " · " + esc(rl.name) : ""}</dd></div><div><dt>Unité</dt><dd>${a.unite ? esc(uniteLabel(a)) : "Aucune"}</dd></div>
+      ${a.ts ? `<div><dt>Dans le service depuis</dt><dd>${fmtDay(a.ts)}</dd></div>` : ""}${seeStats ? `<div><dt>Service cette semaine</dt><dd><span class="pill ${wk >= SERVICE_OBJ ? "libre" : "recherche"}">${fmtDur(wk)}</span></dd></div>` : ""}</dl>
+      <div class="idfoot">Document fictif · jeu de rôle uniquement</div></div>`;
+}
+
+/* ---------- rôles personnalisés et accès (créateur) ---------- */
+function renderRoles() {
+  const el = $("#rolelist"); if (!el) return;
+  const list = [...roles.entries()].map(([id, r]) => Object.assign({ id }, r)).sort((a, b) => (a.name || "").localeCompare(b.name || "", "fr"));
+  el.innerHTML = `<div class="req"><p class="sub2" style="margin:0 0 8px">Un rôle ajoute des droits à un compte. Exemple : « Moniteur d'auto-école » avec seulement « Gérer les permis » et « Accès limité ». Attribue-le ensuite avec « Unité et accès ».</p><button class="btn small primary" data-act="role-new">Créer un rôle</button></div>` +
+    list.map(r => `<div class="req"><div class="top2"><b>${esc(r.name)}</b>${r.limite ? '<span class="pill attente">Accès limité</span>' : ""}</div><div class="sub">${PERMS.filter(p => r.perms && r.perms[p[0]]).map(p => esc(p[1])).join(" · ") || "Aucun droit"}</div>
+      <div class="acts"><button class="btn small" data-act="role-edit" data-id="${esc(r.id)}">Modifier</button>${delBtn("role:" + r.id, "del-role", r.id)}</div></div>`).join("");
+}
+function roleForm(id) {
+  const r = id ? roles.get(id) : null;
+  openModal(`<h2>${r ? "Modifier le rôle" : "Créer un rôle"}</h2><form data-form="role" data-id="${esc(id || "")}">
+    <div class="field"><label for="ro-name">Nom du rôle</label><input id="ro-name" name="name" required maxlength="40" value="${esc(r ? r.name : "")}" placeholder="ex. Moniteur d'auto-école"></div>
+    <div class="field"><span class="lbl">Droits</span>${PERMS.map(p => `<label class="chk"><input type="checkbox" name="p_${p[0]}"${r && r.perms && r.perms[p[0]] ? " checked" : ""}> ${esc(p[1])}</label>`).join("")}</div>
+    <div class="field"><label class="chk"><input type="checkbox" name="limite"${r && r.limite ? " checked" : ""}> Accès limité : ne voir que les modules cochés (plus le code pénal et sa carte)</label></div>
+    <p class="err form-err"></p><div class="mfoot"><button class="btn" type="button" data-act="close">Annuler</button><button class="btn primary" type="submit">Enregistrer</button></div></form>`);
+}
+function agentAcces(uid) {
+  const a = agents.get(uid); if (!a) return;
+  openModal(`<h2>Unité et accès</h2><p class="sub2" style="margin-top:0">${esc(a.name)}</p><form data-form="agentacces" data-id="${esc(uid)}">
+    <div class="field"><label for="aa-role">Rôle personnalisé</label><select id="aa-role" name="roleId"><option value="">Aucun</option>${[...roles.entries()].map(([id, r]) => `<option value="${esc(id)}"${a.roleId === id ? " selected" : ""}>${esc(r.name)}</option>`).join("")}</select></div>
+    <div class="row2"><div class="field"><label for="aa-unite">Unité</label><select id="aa-unite" name="unite"><option value="">Aucune</option>${UNITES.map(u => `<option${a.unite === u.id ? " selected" : ""}>${u.id}</option>`).join("")}</select></div>
+    <div class="field"><label for="aa-fonc">Fonction</label><select id="aa-fonc" name="fonction">${FONCTIONS.map(f => `<option${(a.fonction || "Membre") === f ? " selected" : ""}>${f}</option>`).join("")}</select></div></div>
+    <p class="err form-err"></p><div class="mfoot"><button class="btn" type="button" data-act="close">Annuler</button><button class="btn primary" type="submit">Enregistrer</button></div></form>`);
+}
+
 /* ---------- démarrage ---------- */
 function init() {
   if (Object.values(firebaseConfig).some(v => !v || String(v).includes("COLLE_ICI"))) { renderGate("config"); return; }
@@ -874,12 +1255,13 @@ function init() {
     if (settingUp) return;
     if (!user) {
       teardown(); me = null; await refreshSetup();
-      renderGate(setupDone ? "login" : "setup"); return;
+      if (!setupDone) renderGate("setup"); else renderPublic(pubPage === "login" || pubPage === "join" ? "home" : pubPage);
+      return;
     }
     try {
       const s = await getDoc(doc(db, "agents", user.uid));
       if (!s.exists()) { gateError = "Ce compte n'est pas autorisé. Demande au créateur de t'ajouter."; await signOut(auth); return; }
-      me = Object.assign({ uid: user.uid }, s.data()); startApp();
+      me = Object.assign({ uid: user.uid }, s.data()); await startApp();
     } catch (e) { gateError = errMsg(e); await signOut(auth); }
   });
 }
