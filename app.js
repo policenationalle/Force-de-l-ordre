@@ -13,7 +13,7 @@ const slug = s => (STATUTS.find(x => x[0] === s) || ["", "libre"])[1];
 const VEH_STATUTS = [["Normal", "libre"], ["Volé", "incarcere"], ["Recherché", "recherche"]];
 const vslug = s => (VEH_STATUTS.find(x => x[0] === s) || ["", "libre"])[1];
 const EMAIL_DOMAIN = "goldentown.rp"; // adresse fictive : l'identifiant devient identifiant@goldentown.rp
-const BADGE = `<svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="14" fill="none" stroke="currentColor" stroke-width="2"/><polygon points="16,6 18.8,13 26,13.4 20.4,18 22.3,25 16,21 9.7,25 11.6,18 6,13.4 13.2,13" fill="currentColor"/></svg>`;
+const BADGE = `<img class="logo" src="logo.jpg" alt="" width="44" height="44">`;
 
 /* ---------- Grades (du plus haut au plus bas) ---------- */
 const GRADES = [
@@ -165,12 +165,12 @@ function renderGate(kind) {
       <div class="field"><label for="j-pw">Mot de passe</label><input id="j-pw" name="pw" type="password" required minlength="6" autocomplete="new-password"></div>
       <p class="err form-err">${esc(gateError)}</p><button class="btn primary" type="submit">Créer mon compte</button></form>
     <p class="sub2 gate-alt"><button type="button" class="linkbtn" data-act="gate-login">Retour à la connexion</button> · <button type="button" class="linkbtn" data-act="pub" data-page="home">Accueil</button></p>`;
-  else body = `<h2>Connexion</h2><p class="lead">Accès réservé aux membres des Forces de l'Ordre de Golden Town.</p>
+  else body = `<h2>Connexion</h2><p class="lead">Accès réservé aux membres des Forces de l'Ordre de Nova Life.</p>
     <form data-form="login"><div class="field"><label for="l-ident">Identifiant</label><input id="l-ident" name="ident" required autocomplete="username" autocapitalize="off"></div>
       <div class="field"><label for="l-pw">Mot de passe</label><input id="l-pw" name="pw" type="password" required autocomplete="current-password"></div>
       <p class="err form-err">${esc(gateError)}</p><button class="btn primary" type="submit">Se connecter</button></form>
     <p class="sub2 gate-alt">${settings.signupOpen ? 'Pas encore de compte ? <button type="button" class="linkbtn" data-act="gate-join">Créer mon compte</button>' : 'Nouveau ? <button type="button" class="linkbtn" data-act="gate-join">J\'ai un code d\'invitation</button>'} · <button type="button" class="linkbtn" data-act="pub" data-page="home">Retour à l\'accueil</button></p>`;
-  $("#app").innerHTML = `<div class="top"><div class="wrap"><div class="brand">${BADGE}<div><h1>Forces de l'Ordre</h1><small>Golden Town · RP</small></div></div></div></div><div class="gate"><div class="card">${body}</div></div>`;
+  $("#app").innerHTML = `<div class="top"><div class="wrap"><div class="brand">${BADGE}<div><h1>Forces de l'Ordre</h1><small>Nova Life · RP</small></div></div></div></div><div class="gate"><div class="card">${body}</div></div>`;
 }
 async function refreshSetup() {
   try { setupDone = (await getDoc(doc(db, "meta", "setup"))).exists(); } catch (e) { setupDone = true; }
@@ -231,7 +231,7 @@ const TABID = { accueil: "home", permis: "per", unites: "uni", code: "cod", prof
 const TABFN = () => ({ accueil: updateAccueil, permis: updatePermis, unites: updateUnites, code: updateCodeInterne, profil: updateProfil, fiches: () => { updateList(); updateDetail(); }, vehicules: updateVehicules, mandats: updateMandats, rapports: updateRapports, demandes: updateDemandes, agents: updateAgents, activite: updateActivite, corbeille: updateCorbeille });
 
 function renderShell() {
-  $("#app").innerHTML = `<div class="top"><div class="wrap"><div class="brand">${BADGE}<div><h1>Forces de l'Ordre</h1><small>Golden Town · RP</small></div></div>
+  $("#app").innerHTML = `<div class="top"><div class="wrap"><div class="brand">${BADGE}<div><h1>Forces de l'Ordre</h1><small>Nova Life · RP</small></div></div>
     <div class="who"><button class="whoid" data-act="profil" data-id="${esc(me.uid)}" aria-label="Ma carte professionnelle"><b>${esc(me.name)}</b><span>${esc(me.grade || ROLE[me.role])} · ${ROLE[me.role]}</span></button><button class="btn ghost small" data-act="logout">Déconnexion</button></div></div>
     <div class="tabs"><div class="wrap" role="tablist">${TABS().map(t => `<button class="tab" role="tab" data-act="tab" data-tab="${t[0]}" aria-selected="${t[0] === tab}">${t[1]}${t[0] === "demandes" ? '<span class="count" id="pendcount" hidden></span>' : ""}${t[0] === "mandats" ? '<span class="count red" id="warncount" hidden></span>' : ""}</button>`).join("")}</div></div></div>
     <div class="svcbar" id="svcbar"></div>
@@ -1048,7 +1048,7 @@ document.addEventListener("click", async e => {
     else if (act === "gate-login") { gateError = ""; renderGate("login"); }
     else if (act === "gen-invite") { const code = makeCode(); await setDoc(doc(db, "invites", code), { role: $("#inv-role").value, used: false, createdBy: me.name, createdByUid: me.uid, ts: Date.now() }); toast("Code créé : " + code); }
     else if (act === "copy-invite") {
-      const msg = "Code d'invitation Golden Town RP : " + t.dataset.code + "\nOuvre " + location.origin + location.pathname + " , clique sur « J'ai un code d'invitation » et crée ton compte.";
+      const msg = "Code d'invitation Nova Life RP : " + t.dataset.code + "\nOuvre " + location.origin + location.pathname + " , clique sur « J'ai un code d'invitation » et crée ton compte.";
       try { await navigator.clipboard.writeText(msg); toast("Message copié."); } catch (x) { toast("Copie impossible : note le code " + t.dataset.code); }
     }
     else if (act === "del-invite") { await deleteDoc(doc(db, "invites", t.dataset.code)); toast("Code supprimé."); }
@@ -1113,7 +1113,7 @@ function updateCodeInterne() { const el = $("#cod"); if (el) el.innerHTML = `<h2
 
 /* ---------- accueil public ---------- */
 function pubNav(page) {
-  return `<header class="pubnav"><div class="wrap pubnav-in"><button class="brand pubbrand" data-act="pub" data-page="home">${BADGE}<div><b>Forces de l'Ordre</b><small>Golden Town · RP</small></div></button>
+  return `<header class="pubnav"><div class="wrap pubnav-in"><button class="brand pubbrand" data-act="pub" data-page="home">${BADGE}<div><b>Forces de l'Ordre</b><small>Nova Life · RP</small></div></button>
     <nav class="publinks" aria-label="Pages publiques"><button class="${page === "code" ? "on" : ""}" data-act="pub" data-page="code">Code pénal</button><button class="${page === "casier" ? "on" : ""}" data-act="pub" data-page="casier">Casier judiciaire</button></nav>
     <button class="btn pubcta" data-act="pub" data-page="login">Espace policier</button></div></header>`;
 }
@@ -1121,8 +1121,8 @@ function pubHome() {
   const card = (cls, ic, t, s, pg) => `<button class="qcard ${cls}" data-act="pub" data-page="${pg}"><span class="qic">${icon(ic)}</span><span class="qtx"><b>${t}</b><small>${s}</small></span><span class="qar" aria-hidden="true">→</span></button>`;
   return `<section class="hero"><div class="wrap">
     <span class="herotag"><i></i>${settings.signupOpen ? "Recrutement ouvert" : "Forces de l'ordre · RP"}</span>
-    <h1>Au service de <em>Golden Town</em>, jour et nuit.</h1><div class="goldline"></div>
-    <p class="herotx">Les forces de l'ordre de Golden Town RP : consultez le code pénal, retrouvez un casier judiciaire et rejoignez nos rangs.</p>
+    <h1>Au service de <em>Nova Life</em>, jour et nuit.</h1><div class="goldline"></div>
+    <p class="herotx">Les forces de l'ordre de Nova Life RP : consultez le code pénal, retrouvez un casier judiciaire et rejoignez nos rangs.</p>
     <div class="heroacts"><button class="btn cta" data-act="pub" data-page="casier">Casier judiciaire</button><button class="btn ghostl" data-act="pub" data-page="join">Nous rejoindre →</button></div>
     <div class="quick"><div class="quick-h"><span class="quick-badge">${BADGE}</span><div><small>Accès rapide</small><b>Que souhaitez-vous faire ?</b></div></div>
       ${card("blue", "folder", "Casier judiciaire", "Recherche par nom ou par numéro de dossier", "casier")}
@@ -1131,7 +1131,7 @@ function pubHome() {
       <p class="urg">Urgence réelle ? Composez le 17 ou le 112. Ce site est un jeu de rôle.</p></div>
   </div></section>`;
 }
-function pubCode() { return `<main class="pubmain"><div class="wrap"><h1 class="ph">Code pénal</h1><p class="sub2">Peines et amendes en vigueur à Golden Town. Les montants sont indicatifs, le juge RP décide.</p>${codePageHtml()}</div></main>`; }
+function pubCode() { return `<main class="pubmain"><div class="wrap"><h1 class="ph">Code pénal</h1><p class="sub2">Peines et amendes en vigueur à Nova Life. Les montants sont indicatifs, le juge RP décide.</p>${codePageHtml()}</div></main>`; }
 function pubCasier() {
   return `<main class="pubmain"><div class="wrap"><h1 class="ph">Casier judiciaire</h1><p class="sub2">Entre un nom, un prénom ou un numéro de dossier. Personnages et données entièrement fictifs.</p>
     <div class="bar"><div class="grow"><input id="pq" type="search" aria-label="Rechercher un casier" placeholder="Ex. Dupont Jean, ou GT-12345" value="${esc(pubQuery)}"></div></div>
@@ -1167,7 +1167,7 @@ function renderPublic(page) {
   pubPage = page;
   if (page === "login" || page === "join") { gateError = ""; renderGate(page); return; }
   const body = page === "code" ? pubCode() : page === "casier" ? pubCasier() : pubHome();
-  $("#app").innerHTML = `<div class="pub">${pubNav(page)}${body}<p class="pubfoot">Site de jeu de rôle (RP) · Golden Town est une ville fictive · Aucun lien avec une administration réelle · Urgence réelle : 17 ou 112</p></div>`;
+  $("#app").innerHTML = `<div class="pub">${pubNav(page)}${body}<p class="pubfoot">Site de jeu de rôle (RP) · Nova Life est une ville fictive · Aucun lien avec une administration réelle · Urgence réelle : 17 ou 112</p></div>`;
   if (page === "casier") { if (pubRecords === null) loadPubRecords(); updatePubList(); updatePubDetail(); }
   window.scrollTo(0, 0);
 }
@@ -1261,7 +1261,7 @@ function updateProfil() {
   const on = service.get(profilUid), rl = a.roleId ? roles.get(a.roleId) : null, seeStats = profilUid === me.uid || isCreateur();
   const wk = seeStats ? svcMinutes(profilUid, weekStart()) : null;
   el.innerHTML = `<div class="bar"><button class="btn small" data-act="tab" data-tab="accueil">← Accueil</button>${isCreateur() ? `<button class="btn small" data-act="agent-acces" data-id="${esc(profilUid)}">Unité et accès</button>` : ""}</div>
-    <div class="idcard"><div class="idtop">${BADGE}<div><small>Golden Town · RP</small><b>Carte professionnelle</b></div><span class="idmat">${a.matricule ? "N° " + esc(a.matricule) : "N° —"}</span></div>
+    <div class="idcard"><div class="idtop">${BADGE}<div><small>Nova Life · RP</small><b>Carte professionnelle</b></div><span class="idmat">${a.matricule ? "N° " + esc(a.matricule) : "N° —"}</span></div>
       <div class="idbody"><span class="avatar big">${esc(initials(a.name))}</span><div><h2>${esc(a.name)}</h2><div class="idgrade">${esc(a.grade || ROLE[a.role])}</div>${a.unite ? `<div class="idunit">${esc(uniteLabel(a))}</div>` : ""}</div></div>
       <dl class="facts idfacts"><div><dt>Matricule</dt><dd class="mono">${esc(a.matricule || "—")}</dd></div><div><dt>Statut</dt><dd>${on ? `<span class="pill libre">En service depuis ${fmtHour(on.start)}</span>` : '<span class="pill attente">Hors service</span>'}</dd></div>
       <div><dt>Fonction</dt><dd>${esc(ROLE[a.role])}${rl ? " · " + esc(rl.name) : ""}</dd></div><div><dt>Unité</dt><dd>${a.unite ? esc(uniteLabel(a)) : "Aucune"}</dd></div>
