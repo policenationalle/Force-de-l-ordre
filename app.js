@@ -74,6 +74,9 @@ let unsubs = [], svcTimer = null;
 const PERMIS = { valide: "Valide", suspendu: "Suspendu", sans: "Sans permis" };
 const PERMIS_PILL = { valide: "libre", suspendu: "incarcere", sans: "recherche" };
 const SERVICE_OBJ = 60, SESSION_MAX = 6 * 3600000;
+const PING_EVERY = 3600000, PING_GRACE = 10 * 60000, PING_START = Date.UTC(2026, 11, 27, 8, 30);
+const lastSeen = v => v.lastPing || Math.max(v.start || 0, PING_START);
+const baseTitle = document.title; let sweeping = new Set();
 function weekStart() { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d.getTime(); }
 const fmtDur = m => Math.floor(m / 60) + " h " + String(m % 60).padStart(2, "0");
 const fmtHour = ts => new Date(ts).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
@@ -193,7 +196,7 @@ async function startApp() {
   sub("service", service, collection(db, "service"));
   sub("sessions", sessions, isCreateur() ? query(collection(db, "sessions"), orderBy("end", "desc"), limit(3000)) : query(collection(db, "sessions"), where("uid", "==", me.uid)));
   if (isCreateur()) sub("warnings", warnings, query(collection(db, "warnings"), orderBy("ts", "desc"), limit(300)));
-  clearInterval(svcTimer); svcTimer = setInterval(updateService, 60000);
+  clearInterval(svcTimer); svcTimer = setInterval(svcTick, 20000);
   sub("reports", reports, query(collection(db, "reports"), orderBy("ts", "desc"), limit(300)));
   if (isCreateur()) sub("activity", activity, query(collection(db, "activity"), orderBy("ts", "desc"), limit(2000)));
   if (isMgr()) {
@@ -285,23 +288,62 @@ function updateService() {
   el.innerHTML = `<div class="wrap"><div class="svc-main">
     <button class="btn ${mine ? "danger" : "primary"} big" data-act="svc-toggle">${mine ? "Arrêter mon service" : "Prendre mon service"}</button>
     <div class="svc-me">${mine ? `<b>En service depuis ${fmtHour(mine.start)}</b>` : "<b>Hors service</b>"}<div class="sub2">Cette semaine : <span class="${ok ? "okt" : "badt"}">${fmtDur(wk)}</span> / ${fmtDur(SERVICE_OBJ)} demandées</div></div>
-    <div class="svc-list"><span class="sub2">En service (${list.length})</span> ${list.length ? list.map(v => { const old = now - v.start > SESSION_MAX; return `<span class="chip${old ? " old" : ""}"><i class="dot"></i><button class="linkbtn" data-act="profil" data-id="${esc(v.uid)}">${esc(v.name)}</button> · ${fmtHour(v.start)}${old ? " (oubli ?)" : ""}${old && isMgr() && v.uid !== me.uid ? ` <button class="linkbtn" data-act="svc-close" data-id="${esc(v.uid)}">Clôturer</button>` : ""}</span>`; }).join("") : '<span class="sub2">personne</span>'}</div></div></div>`;
+    <div class="svc-list"><span class="sub2">En service (${list.length})</span> ${list.length ? list.map(v => { const old = now - v.start > SESSION_MAX || now - lastSeen(v) > PING_EVERY; return `<span class="chip${old ? " old" : ""}"><i class="dot"></i><button class="linkbtn" data-act="profil" data-id="${esc(v.uid)}">${esc(v.name)}</button> · ${fmtHour(v.start)}${old ? " (oubli ?)" : ""}${old && isMgr() && v.uid !== me.uid ? ` <button class="linkbtn" data-act="svc-close" data-id="${esc(v.uid)}">Clôturer</button>` : ""}</span>`; }).join("") : '<span class="sub2">personne</span>'}</div></div></div>`;
 }
-async function endService(uid) {
+async function endService(uid, rapport, auto) {
   const cur = service.get(uid); if (!cur) return;
-  const now = Date.now(), el = now - cur.start, dur = Math.min(el, SESSION_MAX), other = uid !== me.uid, batch = writeBatch(db);
+  const now = Date.now(), other = uid !== me.uid, batch = writeBatch(db);
+  const end = auto ? Math.min(now, lastSeen(cur) + PING_EVERY) : now;
+  const el = Math.max(0, end - cur.start), dur = Math.min(el, SESSION_MAX);
   batch.delete(doc(db, "service", uid));
-  batch.set(doc(collection(db, "sessions")), { uid, name: cur.name, start: cur.start, end: now, dur, capped: el > SESSION_MAX, by: me.name, byUid: me.uid, ts: now });
-  logAct(batch, "service_fin", (other ? cur.name + " (clôturé par " + me.name + ") · " : "") + Math.round(dur / 60000) + " min");
+  const sess = { uid, name: cur.name, start: cur.start, end, dur, capped: el > SESSION_MAX, by: auto ? "automatique" : me.name, byUid: me.uid, ts: now };
+  if (auto) sess.inactif = true;
+  if (rapport) sess.rapport = rapport.slice(0, 1500);
+  batch.set(auto ? doc(db, "sessions", "auto_" + uid + "_" + cur.start) : doc(collection(db, "sessions")), sess);
+  if (rapport) batch.set(doc(collection(db, "reports")), { type: "Fin de service", date: fmtDay(now), lieu: "", personnes: "", resume: rapport.slice(0, 1500), by: me.name, byUid: me.uid, ts: now });
+  logAct(batch, "service_fin", (auto ? cur.name + " (inactif, arrêt automatique) · " : other ? cur.name + " (clôturé par " + me.name + ") · " : "") + Math.round(dur / 60000) + " min");
   await batch.commit();
+  if (auto) { toast(other ? "Service de " + cur.name + " arrêté (inactif)." : "Ton service a été arrêté : tu n'as pas confirmé ta présence."); return; }
   toast(other ? "Service de " + cur.name + " clôturé." : "Service terminé : " + fmtDur(Math.round(dur / 60000)) + (el > SESSION_MAX ? " (plafonné à 6 h)." : "."));
 }
+function finServiceForm() {
+  const cur = service.get(me.uid); if (!cur) return;
+  openModal(`<h2>Fin de service</h2><form data-form="finservice">
+    <p class="sub2" style="margin:0 0 10px">Service commencé à ${fmtHour(cur.start)}. Écris ce que tu as fait pendant ce service : le rapport est obligatoire et il est ajouté à l'onglet Rapports.</p>
+    <div class="field"><label for="fs-rap">Rapport de fin de service</label><textarea id="fs-rap" name="rapport" required minlength="10" maxlength="1500" placeholder="Patrouilles, contrôles, interpellations, personnes rencontrées..."></textarea></div>
+    <p class="err form-err"></p><div class="mfoot"><button class="btn" type="button" data-act="close">Rester en service</button><button class="btn danger" type="submit">Envoyer et arrêter mon service</button></div></form>`);
+}
 async function toggleService() {
-  if (service.has(me.uid)) { await endService(me.uid); return; }
+  if (service.has(me.uid)) { finServiceForm(); return; }
   const now = Date.now(), batch = writeBatch(db);
-  batch.set(doc(db, "service", me.uid), { uid: me.uid, name: me.name, grade: me.grade || "", start: now });
+  batch.set(doc(db, "service", me.uid), { uid: me.uid, name: me.name, grade: me.grade || "", start: now, lastPing: now });
   logAct(batch, "service_debut", "");
-  await batch.commit(); toast("Service pris. Bon courage !");
+  await batch.commit(); toast("Service pris. Confirme ta présence toutes les heures.");
+}
+async function pingService() {
+  if (!service.has(me.uid)) return;
+  const t = Date.now(); await updateDoc(doc(db, "service", me.uid), { lastPing: t });
+  const cur = service.get(me.uid); if (cur) cur.lastPing = t;
+  document.getElementById("pingbar")?.remove(); document.title = baseTitle; updateService(); toast("Présence confirmée.");
+}
+function svcTick() {
+  if (!me) { document.getElementById("pingbar")?.remove(); document.title = baseTitle; return; }
+  const now = Date.now();
+  if (loaded.service) service.forEach((v, uid) => {
+    const key = uid + "_" + v.start;
+    if (now - lastSeen(v) > PING_EVERY + PING_GRACE && (uid === me.uid || isMgr()) && !sweeping.has(key)) {
+      sweeping.add(key); endService(uid, "", true).catch(() => { }).finally(() => setTimeout(() => sweeping.delete(key), 60000));
+    }
+  });
+  const mine = service.get(me.uid); let bar = document.getElementById("pingbar");
+  const due = mine && now - lastSeen(mine) >= PING_EVERY;
+  if (due) {
+    const left = Math.max(0, Math.ceil((lastSeen(mine) + PING_EVERY + PING_GRACE - now) / 60000));
+    if (!bar) { bar = document.createElement("div"); bar.id = "pingbar"; bar.className = "pingbar"; document.body.appendChild(bar); }
+    bar.innerHTML = `<div class="pingin"><div><b>Es-tu toujours là ?</b><div class="sub2">Sans réponse, ton service s'arrête dans ${left} min.</div></div><button class="btn primary big" data-act="svc-ping">Je suis là</button></div>`;
+    document.title = "⏰ Es-tu là ? · " + baseTitle;
+  } else { if (bar) bar.remove(); document.title = baseTitle; }
+  updateService();
 }
 function openFiche(id) { closeModal(); tab = "fiches"; selectedId = id; confirmKey = ""; renderTab(); if (window.innerWidth <= 820) { const d = $("#detail"); if (d) d.scrollIntoView({ block: "start" }); } }
 
@@ -804,6 +846,11 @@ const handlers = {
     logAct(batch, "mandat_emis", ow.name);
     await batch.commit(); closeModal(); toast("Mandat émis.");
   },
+  async finservice(fd) {
+    const r = fd.rapport.trim(); if (r.length < 10) throw new Error("Écris un rapport d'au moins 10 caractères.");
+    if (!service.has(me.uid)) { closeModal(); return; }
+    await endService(me.uid, r); closeModal();
+  },
   async rapport(fd) {
     const resume = fd.resume.trim(); if (!resume) throw new Error("Écris un résumé de l'intervention.");
     const body = { type: fd.type, date: fd.date.trim(), lieu: fd.lieu.trim(), personnes: fd.personnes.trim(), resume, by: me.name, byUid: me.uid, ts: Date.now() };
@@ -976,6 +1023,7 @@ document.addEventListener("click", async e => {
     else if (act === "promote") promoForm(id);
     else if (act === "warn") warnForm(id);
     else if (act === "svc-toggle") await toggleService();
+    else if (act === "svc-ping") await pingService();
     else if (act === "svc-close") await endService(id);
     else if (act === "permis-retrait") permisForm(t.dataset.rid || selectedId, "suspendu");
     else if (act === "permis-new") permisForm(null, "valide");
