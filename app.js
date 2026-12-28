@@ -76,7 +76,8 @@ const PERMIS_PILL = { valide: "libre", suspendu: "incarcere", sans: "recherche" 
 const SERVICE_OBJ = 60, SESSION_MAX = 6 * 3600000;
 const PING_EVERY = 3600000, PING_GRACE = 10 * 60000, PING_START = Date.UTC(2026, 11, 27, 8, 30);
 const lastSeen = v => v.lastPing || Math.max(v.start || 0, PING_START);
-const baseTitle = document.title; let sweeping = new Set();
+const baseTitle = document.title; let annQ = "", claP = "sem"; let sweeping = new Set();
+function monthStart() { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(1); return d.getTime(); }
 function weekStart() { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d.getTime(); }
 const fmtDur = m => Math.floor(m / 60) + " h " + String(m % 60).padStart(2, "0");
 const fmtHour = ts => new Date(ts).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
@@ -180,7 +181,7 @@ async function refreshSetup() {
 /* ---------- application ---------- */
 async function startApp() {
   if (me.roleId) { try { const rs = await getDoc(doc(db, "roles", me.roleId)); if (rs.exists()) roles.set(me.roleId, rs.data()); } catch (e) { } }
-  tab = "accueil"; profilUid = null; uniteSel = null; selectedId = null; confirmKey = ""; queryText = ""; filter = "all"; actAgent = "all";
+  tab = "profil"; profilUid = me.uid; uniteSel = null; selectedId = null; confirmKey = ""; queryText = ""; filter = "all"; actAgent = "all";
   Object.keys(loaded).forEach(k => { loaded[k] = false; });
   renderShell();
   const onErr = e => toast(errMsg(e));
@@ -194,7 +195,7 @@ async function startApp() {
   sub("vehicles", vehicles, collection(db, "vehicles"));
   sub("warrants", warrants, collection(db, "warrants"));
   sub("service", service, collection(db, "service"));
-  sub("sessions", sessions, isCreateur() ? query(collection(db, "sessions"), orderBy("end", "desc"), limit(3000)) : query(collection(db, "sessions"), where("uid", "==", me.uid)));
+  sub("sessions", sessions, isCreateur() ? query(collection(db, "sessions"), orderBy("end", "desc"), limit(3000)) : query(collection(db, "sessions"), where("end", ">=", monthStart()), limit(2000)));
   if (isCreateur()) sub("warnings", warnings, query(collection(db, "warnings"), orderBy("ts", "desc"), limit(300)));
   clearInterval(svcTimer); svcTimer = setInterval(svcTick, 20000);
   sub("reports", reports, query(collection(db, "reports"), orderBy("ts", "desc"), limit(300)));
@@ -214,7 +215,7 @@ function teardown() {
 async function logout() { await signOut(auth); }
 
 const TABS = () => {
-  const ok = p => !limited() || can(p), t = [["accueil", "Accueil"]];
+  const ok = p => !limited() || can(p), t = [["profil", "Ma carte"], ["accueil", "Accueil"]];
   if (ok("casiers")) t.push(["fiches", "Casiers"]);
   if (ok("vehicules")) t.push(["vehicules", "Véhicules"]);
   if (ok("mandats")) t.push(["mandats", "Mandats"]);
@@ -222,13 +223,13 @@ const TABS = () => {
   if (ok("rapports")) t.push(["rapports", "Rapports"]);
   if (ok("demandes")) t.push(["demandes", "Demandes"]);
   if (!limited()) t.push(["unites", "Unités"]);
-  t.push(["code", "Code pénal"]);
+  t.push(["annuaire", "Annuaire"], ["classement", "Classement"], ["code", "Code pénal"]);
   if (isMgr()) t.push(["agents", "Agents"]);
   if (isCreateur()) t.push(["activite", "Activité"], ["corbeille", "Corbeille"]);
   return t;
 };
-const TABID = { accueil: "home", permis: "per", unites: "uni", code: "cod", profil: "pro", vehicules: "veh", mandats: "war", rapports: "rep", demandes: "reqs", agents: "ag", activite: "act", corbeille: "cor" };
-const TABFN = () => ({ accueil: updateAccueil, permis: updatePermis, unites: updateUnites, code: updateCodeInterne, profil: updateProfil, fiches: () => { updateList(); updateDetail(); }, vehicules: updateVehicules, mandats: updateMandats, rapports: updateRapports, demandes: updateDemandes, agents: updateAgents, activite: updateActivite, corbeille: updateCorbeille });
+const TABID = { accueil: "home", permis: "per", unites: "uni", code: "cod", profil: "pro", annuaire: "ann", classement: "cla", vehicules: "veh", mandats: "war", rapports: "rep", demandes: "reqs", agents: "ag", activite: "act", corbeille: "cor" };
+const TABFN = () => ({ accueil: updateAccueil, permis: updatePermis, unites: updateUnites, code: updateCodeInterne, profil: updateProfil, annuaire: updateAnnuaire, classement: updateClassement, fiches: () => { updateList(); updateDetail(); }, vehicules: updateVehicules, mandats: updateMandats, rapports: updateRapports, demandes: updateDemandes, agents: updateAgents, activite: updateActivite, corbeille: updateCorbeille });
 
 function renderShell() {
   $("#app").innerHTML = `<div class="top"><div class="wrap"><div class="brand">${BADGE}<div><h1>Forces de l'Ordre</h1><small>Nova Life · RP</small></div></div>
@@ -242,7 +243,8 @@ function renderShell() {
 }
 function renderTab() {
   if (tab !== "profil" && !TABS().some(t => t[0] === tab)) tab = "accueil";
-  document.querySelectorAll(".tab").forEach(b => b.setAttribute("aria-selected", String(b.dataset.tab === tab)));
+  const curTab = tab === "profil" && profilUid !== me.uid ? "annuaire" : tab;
+  document.querySelectorAll(".tab").forEach(b => b.setAttribute("aria-selected", String(b.dataset.tab === curTab)));
   const body = $("#tabbody"); if (!body) return;
   if (tab === "fiches") {
     body.innerHTML = `<div class="bar"><div class="grow"><input id="q" type="search" aria-label="Rechercher" placeholder="Rechercher un nom, un prénom ou un n° de dossier" value="${esc(queryText)}"></div>
@@ -945,6 +947,7 @@ document.addEventListener("input", e => {
   else if (t.id === "pq") { pubQuery = t.value; updatePubList(); }
   else if (t.id === "cq") { codeQ = t.value; updateCodeList(); }
   else if (t.id === "perq") { perQ = t.value; updatePermis(); }
+  else if (t.id === "annq") { annQ = t.value; updateAnnuaireList(); }
   else if (t.id === "f-nom" || t.id === "f-prenom") {
     const form = t.closest("form"); form.dataset.dupok = "";
     if (!form.dataset.id) { const b = form.querySelector("[type=submit]"); if (b) b.textContent = "Enregistrer"; }
@@ -969,7 +972,8 @@ document.addEventListener("click", async e => {
   try {
     if (act === "close") closeModal();
     else if (act === "logout") await logout();
-    else if (act === "tab") { tab = t.dataset.tab; confirmKey = ""; renderTab(); }
+    else if (act === "tab") { tab = t.dataset.tab; if (tab === "profil") profilUid = me.uid; confirmKey = ""; renderTab(); }
+    else if (act === "cla-per") { claP = t.dataset.p; updateClassement(); }
     else if (act === "select") { selectedId = id; confirmKey = ""; updateList(); updateDetail(); if (window.innerWidth <= 820) $("#detail").scrollIntoView({ behavior: "smooth", block: "start" }); }
     else if (act === "open-fiche") openFiche(id);
     else if (act === "ask-key") { confirmKey = t.dataset.key; refreshData(); }
@@ -1260,13 +1264,38 @@ function updateProfil() {
   if (!a) { el.innerHTML = '<div class="empty"><b>Agent introuvable</b></div>'; return; }
   const on = service.get(profilUid), rl = a.roleId ? roles.get(a.roleId) : null, seeStats = profilUid === me.uid || isCreateur();
   const wk = seeStats ? svcMinutes(profilUid, weekStart()) : null;
-  el.innerHTML = `<div class="bar"><button class="btn small" data-act="tab" data-tab="accueil">← Accueil</button>${isCreateur() ? `<button class="btn small" data-act="agent-acces" data-id="${esc(profilUid)}">Unité et accès</button>` : ""}</div>
+  el.innerHTML = `<div class="bar">${profilUid === me.uid ? '<button class="btn small" data-act="tab" data-tab="accueil">← Accueil</button>' : '<button class="btn small" data-act="tab" data-tab="annuaire">← Annuaire</button><button class="btn small" data-act="profil" data-id="' + esc(me.uid) + '">Ma carte</button>'}${isCreateur() ? `<button class="btn small" data-act="agent-acces" data-id="${esc(profilUid)}">Unité et accès</button>` : ""}</div>
     <div class="idcard"><div class="idtop">${BADGE}<div><small>Nova Life · RP</small><b>Carte professionnelle</b></div><span class="idmat">${a.matricule ? "N° " + esc(a.matricule) : "N° —"}</span></div>
       <div class="idbody"><span class="avatar big">${esc(initials(a.name))}</span><div><h2>${esc(a.name)}</h2><div class="idgrade">${esc(a.grade || ROLE[a.role])}</div>${a.unite ? `<div class="idunit">${esc(uniteLabel(a))}</div>` : ""}</div></div>
       <dl class="facts idfacts"><div><dt>Matricule</dt><dd class="mono">${esc(a.matricule || "—")}</dd></div><div><dt>Statut</dt><dd>${on ? `<span class="pill libre">En service depuis ${fmtHour(on.start)}</span>` : '<span class="pill attente">Hors service</span>'}</dd></div>
       <div><dt>Fonction</dt><dd>${esc(ROLE[a.role])}${rl ? " · " + esc(rl.name) : ""}</dd></div><div><dt>Unité</dt><dd>${a.unite ? esc(uniteLabel(a)) : "Aucune"}</dd></div>
       ${a.ts ? `<div><dt>Dans le service depuis</dt><dd>${fmtDay(a.ts)}</dd></div>` : ""}${seeStats ? `<div><dt>Service cette semaine</dt><dd><span class="pill ${wk >= SERVICE_OBJ ? "libre" : "recherche"}">${fmtDur(wk)}</span></dd></div>` : ""}</dl>
       <div class="idfoot">Document fictif · jeu de rôle uniquement</div></div>`;
+}
+
+/* ---------- annuaire et classement ---------- */
+function updateAnnuaire() {
+  const el = $("#ann"); if (!el) return;
+  el.innerHTML = `<div class="bar"><div class="grow"><input id="annq" type="search" aria-label="Rechercher un agent" placeholder="Rechercher un agent, un grade, un matricule ou une unité" value="${esc(annQ)}"></div></div><div class="panel" id="annlist"></div>`;
+  updateAnnuaireList();
+}
+function updateAnnuaireList() {
+  const el = $("#annlist"); if (!el) return;
+  const q = norm(annQ);
+  const list = [...agents.entries()].map(([uid, a]) => Object.assign({ uid }, a))
+    .filter(a => !q || norm([a.name, a.grade, a.matricule, a.unite, a.ident].join(" ")).includes(q))
+    .sort((a, b) => (service.has(b.uid) - service.has(a.uid)) || (a.name || "").localeCompare(b.name || "", "fr"));
+  el.innerHTML = list.length ? list.map(a => agentRow(a)).join("") : '<div class="empty"><b>Aucun agent trouvé</b></div>';
+}
+function updateClassement() {
+  const el = $("#cla"); if (!el) return;
+  const since = claP === "mois" ? monthStart() : weekStart();
+  const rows = [...agents.entries()].map(([uid, a]) => {
+    return Object.assign({ uid, m: svcMinutes(uid, since) }, a);
+  }).filter(r => r.m > 0).sort((x, y) => y.m - x.m || (x.name || "").localeCompare(y.name || "", "fr"));
+  el.innerHTML = `<div class="bar"><div class="seg" role="group" aria-label="Période"><button class="btn small${claP === "sem" ? " primary" : ""}" data-act="cla-per" data-p="sem">Cette semaine</button><button class="btn small${claP === "mois" ? " primary" : ""}" data-act="cla-per" data-p="mois">Ce mois-ci</button></div></div>
+    <div class="panel">${rows.length ? rows.map((r, i) => `<div class="rkrow"><span class="rk rk${i < 3 ? i + 1 : ""}">${i + 1}</span><div class="rkmain">${agentRow(r, `<span class="pill ${claP === "sem" ? (r.m >= SERVICE_OBJ ? "libre" : "attente") : "libre"}">${fmtDur(r.m)}</span>`)}</div></div>`).join("") : '<div class="empty"><b>Personne n\'a encore fait de service sur cette période</b></div>'}</div>
+    <p class="sub2">Temps de service cumulé, service en cours compris. Objectif hebdomadaire : ${fmtDur(SERVICE_OBJ)}.</p>`;
 }
 
 /* ---------- rôles personnalisés et accès (créateur) ---------- */
